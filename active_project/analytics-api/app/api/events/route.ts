@@ -1,6 +1,17 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { pushEventBatch } from '../../../lib/redis';
+import { pushEventBatch, getRedis } from '../../../lib/redis';
 import { v4 as uuidv4 } from 'uuid';
+import * as crypto from 'crypto';
+
+const VCSS_SECRET_KEY = process.env.VCSS_SECRET_KEY || 'default_insecure_vcss_secret_key_for_dev_only';
+
+function signPayload(payload: string): string {
+  return crypto.createHmac('sha256', VCSS_SECRET_KEY).update(payload).digest('hex');
+}
+
+function hashPayload(payload: string): string {
+  return crypto.createHash('sha256').update(payload).digest('hex');
+}
 
 export const runtime = 'nodejs';
 
@@ -60,6 +71,12 @@ export async function POST(req: NextRequest) {
     const streamPayloads: Record<string, unknown>[] = [];
     const inserted: string[] = [];
     const errors: string[] = [];
+    const signatures: Array<{event_id: string, signature: string, state_root: string}> = [];
+    
+    // Process State Roots: assume batch belongs to a single session
+    const sessionId = events[0].session_id.substring(0, 128);
+    const redis = getRedis();
+    let stateRoot = await redis.get(`session:${sessionId}:root`) || '0000000000000000000000000000000000000000000000000000000000000000';
 
     for (const event of events) {
       // ── Validation ──────────────────────────────────────────────
@@ -148,6 +165,22 @@ export async function POST(req: NextRequest) {
         };
       }
 
+      // ── VCSS Cryptographic Attestation ──────────────────────────
+      const eventPayloadString = JSON.stringify({ event: eventRecord, context: contextRecord });
+      const nextRoot = hashPayload(stateRoot + eventPayloadString);
+      
+      // Sign the transition: "I attest that Event X resulted in State Root Y"
+      const signaturePayload = `${eventId}:${nextRoot}`;
+      const signature = signPayload(signaturePayload);
+
+      stateRoot = nextRoot;
+
+      signatures.push({
+        event_id: eventId,
+        signature,
+        state_root: stateRoot
+      });
+
       // ── Push to Redis stream ────────────────────────────────────
       streamPayloads.push({ event: eventRecord, context: contextRecord });
       inserted.push(eventId);
@@ -156,11 +189,13 @@ export async function POST(req: NextRequest) {
     // Batch push all validated events to Redis in a single pipeline
     if (streamPayloads.length > 0) {
       await pushEventBatch(streamPayloads);
+      await redis.set(`session:${sessionId}:root`, stateRoot, 'EX', 86400); // 24hr expiry
     }
 
     return NextResponse.json({
       success: true,
       inserted: inserted.length,
+      signatures,
       errors: errors.length > 0 ? errors : undefined,
     }, {
       status: 200,

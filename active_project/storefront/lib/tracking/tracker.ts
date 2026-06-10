@@ -12,12 +12,7 @@
  * - No gradients exchanged, no model weights uploaded.
  */
 import { intentCalculator, type IntentVector, type SessionSignals } from './local_model';
-import { zkSegments } from './zk_segments';
-
-// Initialize ZK segment tracking on load
-if (typeof window !== 'undefined') {
-  zkSegments.init();
-}
+import { vcssProver } from './vcss_prover';
 
 const ANALYTICS_API = process.env.NEXT_PUBLIC_ANALYTICS_API_URL || 'http://localhost:3001';
 const BATCH_SIZE = 10;
@@ -105,12 +100,19 @@ async function flush() {
   queue = [];
 
   try {
-    await fetch(`${ANALYTICS_API}/api/events`, {
+    const res = await fetch(`${ANALYTICS_API}/api/events`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(batch),
       keepalive: true, // ensures delivery even on page unload
     });
+
+    if (res.ok) {
+      const data = await res.json();
+      if (data.signatures) {
+        vcssProver.appendSignatures(data.signatures);
+      }
+    }
   } catch (err) {
     // Silently fail — don't break the app
     console.debug('[tracker] Failed to flush events:', err);
@@ -427,10 +429,9 @@ export const tracker = {
       sessionContext.lastListingPosition = product.listingPosition;
     }
 
-    // Track return views for ZK segments
+    // Track return views
     if (sessionContext.productsSeen.some(p => p.id === product.id)) {
       sessionContext.returnViewCount += 1;
-      zkSegments.recordReturnView();
     }
 
     // Reset scroll depth, velocity, hesitations, and record page entry time
@@ -451,9 +452,6 @@ export const tracker = {
       category: product.category,
       properties: ctx,  // full decision context in properties
     });
-
-    // ZK Segments: record view counter (category tracked for power_browser)
-    zkSegments.recordView(product.category);
 
     // Update session state AFTER tracking
     sessionContext.productsSeen.push({
@@ -496,14 +494,15 @@ export const tracker = {
 
     sessionContext.cartAdds += 1;
 
-    // ZK Segments: record spend commitment
-    zkSegments.recordSpendCommitment(product.price * (product.quantity || 1));
-
-    // Check if any segments now qualify (async, non-blocking)
+    // Check if we should trigger an optimistic intervention and settle the proof
     if (sessionContext.productsSeen.length % 5 === 0 || sessionContext.cartAdds > 0) {
       const sessionId = getOrCreateSessionId();
       if (sessionId) {
-        zkSegments.checkAndProve(sessionId).catch(() => {});
+        // Trigger the Tier C Optimistic UI flow:
+        // We assume the discount is granted on the frontend immediately,
+        // and we run the Web Worker to generate the proof and settle it.
+        const intentVector = buildAndUpdateIntentVector();
+        vcssProver.proveAndSettle(sessionId, intentVector).catch(() => {});
       }
     }
   },

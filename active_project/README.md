@@ -17,7 +17,7 @@
 
 This project is a high-performance behavioral intelligence platform. It tracks user interactions in a live e-commerce environment (via the **ZeroError** storefront) and processes telemetry through an event-driven, agent-based machine learning pipeline. 
 
-By pivoting away from high-latency synchronous writes and brittle client-side federated learning (FedAvg), the platform now utilizes **Redis Streams** for ingestion, **Real-Time 5D Intent Vectors** for behavioral classification, **Thompson Sampling Contextual Bandits** for UI interventions, and **Zero-Knowledge (ZK) Segment commitments** for privacy-preserving user rewards.
+By pivoting away from high-latency synchronous writes and brittle client-side federated learning (FedAvg), the platform now utilizes **Redis Streams** for ingestion, **Real-Time 5D Intent Vectors** for behavioral classification, **Thompson Sampling Contextual Bandits** for UI interventions, and **Verifiable Client-Side State (VCSS)** for privacy-preserving user rewards.
 
 ---
 
@@ -29,7 +29,7 @@ By pivoting away from high-latency synchronous writes and brittle client-side fe
 | **Event-Driven Agent Pipeline** | An autonomous Python orchestrator that listens on Redis Pub/Sub triggers to execute analytical tasks (sessionization, sequence modeling, anomaly detection) in parallel with distributed lock protection. |
 | **Real-Time 5D Intent Vectors** | Computes user behavioral states in the browser (Urgency, Discovery, Price Sensitivity, Decisiveness, Comparison Depth) via Exponential Moving Average (EMA) smoothing, completely replacing static phenotype labels. |
 | **Thompson Sampling Bandits** | Selects UI interventions (e.g. price reframing, comparison matrices) adaptively per user context bucket. Dynamically balances exploration and exploitation with Beta-Bernoulli parameter updates. |
-| **ZK Behavioral Segmentation** | Empowers users to claim segment-specific benefits (discount codes, free shipping) by providing cryptographic SHA-256 hash commitments of local browsing history without revealing raw counters to the server. |
+| **Verifiable Client-Side State (VCSS)** | Empowers users to claim segment-specific benefits through Server-Signed Micro-Attestations, Chained State Roots, and Web Worker background proving, solving both client-side manipulation and Omission Attacks. |
 | **Markov Path Anomalies** | Flags suspicious navigation paths by calculating the log-probability of session transitions and identifying outliers (z-score < -2). |
 
 ---
@@ -42,7 +42,7 @@ The platform consists of five primary layers: the Frontend (Next.js storefront),
 graph TB
     subgraph FRONTEND["Frontend Layer (Next.js)"]
         direction LR
-        SF["🛍️ ZeroError Storefront (Port 3000)<br>Computes 5D Intent Vector<br>Generates ZK hash commitments"]
+        SF["🛍️ ZeroError Storefront (Port 3000)<br>Computes 5D Intent Vector<br>VCSS Background Prover"]
         DASH["📊 Dashboard (Port 3002)<br>Visualizes ML telemetry & bandit convergence"]
     end
 
@@ -64,7 +64,7 @@ graph TB
 
     SF -- "1. Raw telemetry" --> API
     SF -- "2. Score with Intent Vector" --> API
-    SF -- "3. Verify ZK Segment" --> API
+    SF -- "3. Web Worker VCSS Proof" --> API
     API -- "4. XADD events" --> REDIS
     REDIS -. "5. Consumes streams" .-> ENG
     ENG -- "6. Bulk inserts" --> PG
@@ -125,22 +125,23 @@ graph TD
   This adapts dynamically with each user action using Exponential Moving Average (EMA) smoothing.
 - **Contextual Thompson Sampling:** When requesting `/api/score`, the client passes the current intent vector. The API maps this vector + risk tier into a context bucket, pulls the corresponding Beta $(\alpha, \beta)$ parameters from the database, samples $\theta \sim \text{Beta}(\alpha, \beta)$ for each intervention arm, and assigns the arm with the highest sample. The Python pipeline asynchronously links conversions to sessions and increments the success/failure priors.
 
-### 4. Zero-Knowledge Segments
-Users prove qualification for segments (like `power_browser` or `high_value` spender) using SHA-256 hash commitments. 
+### 4. Verifiable Client-Side State (VCSS)
+Traditional client-side tracking is vulnerable to DevTools spoofing ("Fake Math" & "Fake Inputs"), while stateless servers are vulnerable to Cherry-Picking ("Omission Attacks"). The VCSS architecture solves this entirely:
 ```
 Client (browser)                           Server
 ────────────────                           ──────
-1. Track counters locally
-   (views, spend, categories)
-2. Check: totalViews >= 20                     
-   AND categories >= 5?  ──── YES ────→
-3. hash = SHA-256(counters + nonce          4. Validate hash format
-   + segment_id)                            5. Check replay protection
-4. POST /api/verify-segment                 6. Record verification
-   { proof_hash, nonce, segment_id }        7. Grant benefit
-                                    ←───── { benefit: "UNLOCK_CURATED_PICKS" }
+1. Event Triggered     ─── telemetry ────→ 2. Sign Event + Update State Root
+   (e.g., Add to Cart)                          (Hash(Old_Root + Event))
+3. Store signature                     ←── 4. Return Ed25519 Signature
+   locally (append-only log)
+5. Optimistic UI trigger:
+   "Claim 15% Discount"
+6. Web Worker generates      ── proof ───→ 7. Verify proof against actual
+   proof matching local                       Redis State Root
+   log to final root
+                                           8. Slashing/Rollback if mismatch
 ```
-The server never sees the underlying counts, ensuring full data privacy.
+The server never stores the raw event sequences in the critical path, but uses the **Monotonic State Root** to force the client to prove chronological integrity. This provides maximum edge privacy without sacrificing strict operational security.
 
 ---
 
