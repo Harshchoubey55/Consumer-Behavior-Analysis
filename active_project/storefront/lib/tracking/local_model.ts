@@ -1,215 +1,242 @@
 /**
- * local_model.ts
- * ==============
- * Client-side logistic regression for FedAvg-inspired federated behavioral phenotyping.
+ * local_model.ts — Intent Vector Calculator
+ * ==========================================
+ * Computes a real-time 5-dimensional Intent Vector in the browser.
  *
- * What this does:
- *   1. Initializes from the server's global model weights (fetched on page load).
- *   2. As the user browses, accumulates (features, label) training pairs from
- *      decision context snapshots: each product view is one sample, label=1 if
- *      the user added it to cart during the session, 0 otherwise.
- *   3. On session end (beforeunload), runs 3 SGD passes over the session data.
- *   4. Computes Δw = w_local - w_global.
- *   5. Sends a sparse-compressed Δw to /api/fedavg-update.
- *      Raw events are NEVER sent — only the gradient delta.
+ * The vector captures the user's CURRENT behavioral state as a fluid
+ * spectrum rather than a rigid archetype label. It updates continuously
+ * as the user scrolls, clicks, and navigates — not on a 15-minute cron.
  *
- * What this is NOT:
- *   - Full federated learning with cryptographic privacy.
- *   - A production ML model — 15 parameters on 3-10 samples per session
- *     won't converge to a useful classifier. The VALUE is in the aggregate
- *     across many sessions, not in any individual model.
+ * Dimensions:
+ *   [0] urgency           — How rushed is the user? (fast scrolls, few views, direct nav)
+ *   [1] discovery          — How exploratory? (many views, broad categories, deep scrolls)
+ *   [2] price_sensitivity  — How price-conscious? (viewing cheap items, comparing prices)
+ *   [3] decisiveness       — How decisive? (short session, few views before cart add)
+ *   [4] comparison_depth   — How much comparison? (return views, same-category browsing)
  *
- * Implementation:
- *   Pure TypeScript logistic regression. Zero dependencies.
- *   A 15-parameter LR is trivial: sigmoid(w·x), SGD update w += η*(y-ŷ)*x
+ * Each dimension is a [0, 1] float, smoothed with an exponential moving
+ * average so the vector evolves gradually — no jarring jumps.
+ *
+ * This replaces the FedAvg logistic regression. No gradients are exchanged.
+ * The vector is passed directly to the /api/score endpoint for real-time
+ * intervention selection via Thompson Sampling.
+ *
+ * Implementation: Pure TypeScript. Zero dependencies.
  */
 
-const ANALYTICS_API = process.env.NEXT_PUBLIC_ANALYTICS_API_URL || 'http://localhost:3001';
-
-// ── Feature names (must match FEATURE_NAMES in fedavg_aggregator.py) ────────
-export const FEATURE_NAMES = [
-  'prior_product_views',   // 0
-  'prior_cart_adds',       // 1
-  'prior_searches',        // 2
-  'session_duration_s',    // 3
-  'price_rank_in_session', // 4
-  'price_vs_median_pct',   // 5
-  'is_most_expensive',     // 6
-  'is_cheapest',           // 7
-  'scroll_depth_pct',      // 8
-  'time_on_page_s',        // 9
-  'is_from_search',        // 10
-  'is_return_view',        // 11
-  'same_category_views',   // 12
-  'hour_of_day',           // 13
-  'scroll_velocity',       // 14
+// ── Intent Vector dimension indices ─────────────────────────────────────────
+export const INTENT_DIMS = [
+  'urgency',
+  'discovery',
+  'price_sensitivity',
+  'decisiveness',
+  'comparison_depth',
 ] as const;
 
-export const N_FEATURES = FEATURE_NAMES.length;
+export const N_DIMS = INTENT_DIMS.length;
 
-const LEARNING_RATE = 0.01;
-const SGD_EPOCHS    = 3;
-const TOP_K_SPARSE  = 7;     // send only the 7 largest gradient components
-const SESSIONKEY_WEIGHTS = '_ba_global_w';
+// EMA smoothing factor — lower = smoother (0.3 means 30% new signal, 70% old)
+const EMA_ALPHA = 0.3;
 
-type DecisionSample = {
-  features: number[];   // length N_FEATURES
-  label: number;        // 1 = added to cart later, 0 = viewed without adding
+// ── Types ───────────────────────────────────────────────────────────────────
+
+export type IntentVector = [number, number, number, number, number];
+
+export type SessionSignals = {
+  // Timing
+  sessionDurationS: number;
+  timeSinceLastEventMs: number;
+  timeOnCurrentPageMs: number;
+  // Scroll
+  scrollDepthPct: number;
+  scrollVelocityAvg: number;
+  // Navigation
+  totalProductViews: number;
+  uniqueCategoriesViewed: number;
+  returnViewCount: number;
+  sameCategoryViews: number;
+  searchCount: number;
+  // Price
+  pricesViewed: number[];
+  currentProductPrice: number | null;
+  // Cart
+  cartAdds: number;
+  // Engagement
+  microHesitations: number;
+  isFromSearch: boolean;
 };
 
-// ── Math helpers ──────────────────────────────────────────────────────────────
+// ── Math helpers ────────────────────────────────────────────────────────────
 
-function sigmoid(x: number): number {
-  return 1 / (1 + Math.exp(-Math.max(-20, Math.min(20, x))));
+function clamp01(x: number): number {
+  return Math.max(0, Math.min(1, x));
 }
 
-function dot(a: number[], b: number[]): number {
-  let s = 0;
-  for (let i = 0; i < a.length; i++) s += a[i] * b[i];
-  return s;
+function ema(oldVal: number, newVal: number, alpha: number = EMA_ALPHA): number {
+  return oldVal + alpha * (newVal - oldVal);
 }
 
-function normalize(features: number[]): number[] {
-  // Simple per-feature clipping + scale to [-1, 1] range
-  const scales = [10, 5, 5, 3600, 10, 200, 1, 1, 100, 300, 1, 1, 10, 24, 1000];
-  return features.map((v, i) => Math.max(-1, Math.min(1, v / (scales[i] || 1))));
+// ── Dimension calculators ───────────────────────────────────────────────────
+// Each function takes raw session signals and returns a [0, 1] score.
+
+function computeUrgency(s: SessionSignals): number {
+  // High urgency = fast scrolling + few product views + short dwell times
+  const scrollSpeed = clamp01(s.scrollVelocityAvg / 800);            // fast scroll → 1
+  const fewViews = clamp01(1 - s.totalProductViews / 8);             // fewer views → 1
+  const shortDwell = clamp01(1 - s.timeOnCurrentPageMs / 30000);     // short dwell → 1
+  const directNav = s.isFromSearch ? 0.7 : 0.3;                     // search = more directed
+  const shortSession = clamp01(1 - s.sessionDurationS / 300);       // short session → 1
+
+  return clamp01(
+    scrollSpeed * 0.25 +
+    fewViews * 0.2 +
+    shortDwell * 0.25 +
+    directNav * 0.15 +
+    shortSession * 0.15
+  );
 }
 
-// ── Local Model class ─────────────────────────────────────────────────────────
+function computeDiscovery(s: SessionSignals): number {
+  // High discovery = many product views, diverse categories, deep scrolls
+  const manyViews = clamp01(s.totalProductViews / 10);               // many views → 1
+  const broadCategories = clamp01(s.uniqueCategoriesViewed / 5);     // diverse → 1
+  const deepScroll = clamp01(s.scrollDepthPct / 100);                // deep scroll → 1
+  const longSession = clamp01(s.sessionDurationS / 600);            // long session → 1
+  const searchUsage = clamp01(s.searchCount / 3);                    // searches → 1
 
-class LocalModel {
-  private w: number[];          // current local weights
-  private wGlobal: number[];    // global weights at session start (for Δw)
-  private samples: DecisionSample[] = [];
-  private sessionId: string = '';
+  return clamp01(
+    manyViews * 0.25 +
+    broadCategories * 0.25 +
+    deepScroll * 0.2 +
+    longSession * 0.15 +
+    searchUsage * 0.15
+  );
+}
 
-  constructor() {
-    this.w = Array(N_FEATURES).fill(0);
-    this.wGlobal = Array(N_FEATURES).fill(0);
-  }
+function computePriceSensitivity(s: SessionSignals): number {
+  if (s.pricesViewed.length === 0 || s.currentProductPrice === null) return 0.5;
 
-  /** Load global weights from sessionStorage cache (set on page load). */
-  initFromStorage(): void {
-    try {
-      const stored = sessionStorage.getItem(SESSIONKEY_WEIGHTS);
-      if (stored) {
-        const parsed = JSON.parse(stored) as number[];
-        if (parsed.length === N_FEATURES) {
-          this.w = [...parsed];
-          this.wGlobal = [...parsed];
-        }
-      }
-    } catch {
-      // sessionStorage unavailable (SSR or privacy mode) — use zeros
-    }
-  }
+  const sorted = [...s.pricesViewed].sort((a, b) => a - b);
+  const median = sorted[Math.floor(sorted.length / 2)];
+  const min = sorted[0];
 
-  setSessionId(id: string): void {
-    this.sessionId = id;
+  // How close is current product to the cheapest they've seen?
+  const priceRange = (sorted[sorted.length - 1] - min) || 1;
+  const closenessToMin = clamp01(1 - (s.currentProductPrice - min) / priceRange);
+
+  // Is the current product below median?
+  const belowMedian = s.currentProductPrice < median ? 0.7 : 0.3;
+
+  // Many price comparisons = more price-sensitive behavior
+  const comparisonCount = clamp01(s.pricesViewed.length / 8);
+
+  return clamp01(
+    closenessToMin * 0.4 +
+    belowMedian * 0.3 +
+    comparisonCount * 0.3
+  );
+}
+
+function computeDecisiveness(s: SessionSignals): number {
+  // High decisiveness = quick cart adds, few views, low hesitation
+  const quickCartAdd = s.cartAdds > 0
+    ? clamp01(1 - s.totalProductViews / (s.cartAdds * 5))  // fewer views per cart add → 1
+    : 0.2;
+  const lowHesitation = clamp01(1 - s.microHesitations / 5);         // few hesitations → 1
+  const shortSession = clamp01(1 - s.sessionDurationS / 300);       // short session → 1
+  const fewReturns = clamp01(1 - s.returnViewCount / 5);             // few return views → 1
+
+  return clamp01(
+    quickCartAdd * 0.35 +
+    lowHesitation * 0.25 +
+    shortSession * 0.2 +
+    fewReturns * 0.2
+  );
+}
+
+function computeComparisonDepth(s: SessionSignals): number {
+  // High comparison = return views, same-category browsing, many views
+  const returnViews = clamp01(s.returnViewCount / 4);                // many returns → 1
+  const sameCatViews = clamp01(s.sameCategoryViews / 5);             // same category → 1
+  const manyViews = clamp01(s.totalProductViews / 8);                // many views → 1
+  const longDwell = clamp01(s.timeOnCurrentPageMs / 30000);          // long dwell → 1
+
+  return clamp01(
+    returnViews * 0.3 +
+    sameCatViews * 0.3 +
+    manyViews * 0.2 +
+    longDwell * 0.2
+  );
+}
+
+// ── Intent Vector Calculator class ──────────────────────────────────────────
+
+class IntentVectorCalculator {
+  private vector: IntentVector = [0.5, 0.5, 0.5, 0.5, 0.5]; // start neutral
+  private updateCount: number = 0;
+
+  /**
+   * Recalculate the intent vector from current session signals.
+   * Uses EMA smoothing so the vector evolves gradually.
+   */
+  update(signals: SessionSignals): IntentVector {
+    const rawUrgency = computeUrgency(signals);
+    const rawDiscovery = computeDiscovery(signals);
+    const rawPriceSens = computePriceSensitivity(signals);
+    const rawDecisive = computeDecisiveness(signals);
+    const rawComparison = computeComparisonDepth(signals);
+
+    // Use higher alpha for first few updates to converge faster from neutral
+    const alpha = this.updateCount < 3 ? 0.6 : EMA_ALPHA;
+
+    this.vector = [
+      ema(this.vector[0], rawUrgency, alpha),
+      ema(this.vector[1], rawDiscovery, alpha),
+      ema(this.vector[2], rawPriceSens, alpha),
+      ema(this.vector[3], rawDecisive, alpha),
+      ema(this.vector[4], rawComparison, alpha),
+    ];
+
+    this.updateCount++;
+    return this.getVector();
   }
 
   /**
-   * Add a training sample from a product view.
-   * Call this when a product is viewed; update label when cart event fires.
+   * Get the current intent vector (rounded to 4 decimal places).
    */
-  addSample(contextFeatures: Record<string, number | boolean | null>): void {
-    const features = FEATURE_NAMES.map(name => {
-      const v = contextFeatures[name];
-      if (v === null || v === undefined) return 0;
-      return typeof v === 'boolean' ? (v ? 1 : 0) : Number(v) || 0;
-    });
-    this.samples.push({ features: normalize(features), label: 0 });
+  getVector(): IntentVector {
+    return this.vector.map(v =>
+      Math.round(v * 10000) / 10000
+    ) as IntentVector;
   }
 
-  /** Mark the most recent sample as a cart-add (label = 1). */
-  markLastAsCartAdd(): void {
-    if (this.samples.length > 0) {
-      this.samples[this.samples.length - 1].label = 1;
-    }
-  }
-
-  /** Run SGD and compute Δw. Returns true if update is worth sending. */
-  computeUpdate(): { indices: number[]; values: number[]; nSamples: number } | null {
-    if (this.samples.length < 3) return null; // not enough data for a meaningful gradient
-
-    // SGD training
-    const w = [...this.w];
-    for (let epoch = 0; epoch < SGD_EPOCHS; epoch++) {
-      for (const { features, label } of this.samples) {
-        const pred = sigmoid(dot(w, features));
-        const err  = label - pred;
-        for (let j = 0; j < N_FEATURES; j++) {
-          w[j] += LEARNING_RATE * err * features[j];
-        }
+  /**
+   * Get the dominant intent dimension name and score.
+   */
+  getDominantIntent(): { dimension: string; score: number } {
+    let maxIdx = 0;
+    let maxVal = this.vector[0];
+    for (let i = 1; i < N_DIMS; i++) {
+      if (this.vector[i] > maxVal) {
+        maxVal = this.vector[i];
+        maxIdx = i;
       }
     }
-
-    // Δw = w_local_trained - w_global
-    const delta = w.map((wi, i) => wi - this.wGlobal[i]);
-
-    // Sparse compression: keep top-K by absolute value
-    const indexed = delta.map((v, i) => ({ i, v }));
-    indexed.sort((a, b) => Math.abs(b.v) - Math.abs(a.v));
-    const topK = indexed.slice(0, TOP_K_SPARSE).filter(x => Math.abs(x.v) > 1e-6);
-
-    if (topK.length === 0) return null;
-
-    return {
-      indices:  topK.map(x => x.i),
-      values:   topK.map(x => parseFloat(x.v.toFixed(6))),
-      nSamples: this.samples.length,
-    };
+    return { dimension: INTENT_DIMS[maxIdx], score: maxVal };
   }
 
-  /** Send gradient delta to the analytics API. */
-  async sendUpdate(sessionId: string): Promise<void> {
-    if (typeof window === 'undefined') return;
-
-    const update = this.computeUpdate();
-    if (!update) return;
-
-    try {
-      await fetch(`${ANALYTICS_API}/api/fedavg-update`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          session_id:    sessionId,
-          n_samples:     update.nSamples,
-          delta_indices: update.indices,
-          delta_values:  update.values,
-        }),
-        keepalive: true, // survive beforeunload
-      });
-    } catch {
-      // Non-fatal — fedavg updates are best-effort
-    }
+  /**
+   * Reset the vector (e.g., on new session).
+   */
+  reset(): void {
+    this.vector = [0.5, 0.5, 0.5, 0.5, 0.5];
+    this.updateCount = 0;
   }
 
-  getSampleCount(): number {
-    return this.samples.length;
+  getUpdateCount(): number {
+    return this.updateCount;
   }
 }
 
 // ── Singleton export ──────────────────────────────────────────────────────────
-export const localModel = new LocalModel();
-
-// ── Bootstrap: fetch global weights on first load ─────────────────────────────
-export async function initGlobalModel(): Promise<void> {
-  if (typeof window === 'undefined') return;
-
-  try {
-    const res = await fetch(`${ANALYTICS_API}/api/global-model`, {
-      cache: 'no-store',
-    });
-    if (!res.ok) return;
-
-    const data = await res.json();
-    if (Array.isArray(data.weights) && data.weights.length === N_FEATURES) {
-      sessionStorage.setItem(SESSIONKEY_WEIGHTS, JSON.stringify(data.weights));
-      localModel.initFromStorage();
-    }
-  } catch {
-    // Gracefully degrade — localModel uses zeros
-    localModel.initFromStorage();
-  }
-}
+export const intentCalculator = new IntentVectorCalculator();

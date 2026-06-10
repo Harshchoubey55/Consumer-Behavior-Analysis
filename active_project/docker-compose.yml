@@ -19,11 +19,26 @@ services:
       - ./analytics-engine/sql/004_context.sql:/docker-entrypoint-initdb.d/04_context.sql
       - ./analytics-engine/sql/005_context_seed.sql:/docker-entrypoint-initdb.d/05_context_seed.sql
       - ./analytics-engine/sql/006_phenotypes.sql:/docker-entrypoint-initdb.d/06_phenotypes.sql
+      - ./analytics-engine/sql/007_intent_bandit_zk.sql:/docker-entrypoint-initdb.d/07_intent_bandit_zk.sql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d analytics_db"]
       interval: 5s
       timeout: 5s
       retries: 10
+
+  # ─── Redis (event stream buffer + pub/sub trigger) ─────────────
+  redis:
+    image: redis:7-alpine
+    container_name: analytics_redis
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    volumes:
+      - redis_data:/data
 
   # ─── Analytics API (event ingestion + analytics endpoints) ─────
   analytics-api:
@@ -33,12 +48,15 @@ services:
     container_name: analytics_api
     environment:
       DATABASE_URL: postgresql://postgres:postgres@postgres:5432/analytics_db
+      REDIS_URL: redis://redis:6379
       STOREFRONT_URL: http://localhost:3000
       NODE_ENV: development
     ports:
       - "3001:3001"
     depends_on:
       postgres:
+        condition: service_healthy
+      redis:
         condition: service_healthy
     volumes:
       - ./analytics-api:/app
@@ -82,7 +100,7 @@ services:
       - /app/node_modules
       - /app/.next
 
-  # ─── Analytics Engine (Python processor) ──────────────────────
+  # ─── Analytics Engine (Python processor + event consumer) ──────
   analytics-engine:
     build:
       context: ./analytics-engine
@@ -90,21 +108,20 @@ services:
     container_name: analytics_engine
     environment:
       DATABASE_URL: postgresql://postgres:postgres@postgres:5432/analytics_db
+      REDIS_URL: redis://redis:6379
     depends_on:
       postgres:
         condition: service_healthy
-    # Runs once on start, then on a schedule
+      redis:
+        condition: service_healthy
+    # Service mode: runs event consumer + event-driven pipeline + 15min fallback
     command: >
       sh -c "
         echo 'Waiting for DB...' &&
         sleep 5 &&
         python processors/pipeline.py --mode=full &&
-        echo 'Initial pipeline run complete.' &&
-        while true; do
-          sleep 900;
-          python processors/pipeline.py --mode=incremental;
-          echo 'Incremental pipeline run complete.';
-        done
+        echo 'Initial full pipeline run complete.' &&
+        python processors/pipeline.py --mode=service
       "
     volumes:
       - ./analytics-engine:/app
@@ -112,4 +129,5 @@ services:
 
 volumes:
   postgres_data:
+  redis_data:
   engine_models:

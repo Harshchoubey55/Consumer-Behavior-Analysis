@@ -21,9 +21,7 @@ Agent execution model:
   │  FunnelAgent ──────────────────────────────────────────────────┤
   │  SequenceModelAgent ────────── AnomalyDetectionAgent ──────────┤
   │  ContextAnalysisAgent ─────── PhenotypeAgent ──────────────────┤
-  │                               EvaluationAgent (full only) ──────┤
-  │                               InterventionAgent ───────────────┤
-  │                               FedAvgAgent (full only) ──────────┘
+  │                               EvaluationAgent (full only) ──────┘
   └─────────────────────────────────────────────────────────────────
 """
 
@@ -98,12 +96,6 @@ def _load_agents(mode: str) -> List[BaseAgent]:
             agents.append(EvaluationAgent())
         except Exception as e:
             log.warning(f"EvaluationAgent unavailable: {e}")
-
-        try:
-            from fedavg_aggregator import FedAvgAgent
-            agents.append(FedAvgAgent())
-        except Exception as e:
-            log.warning(f"FedAvgAgent unavailable: {e}")
 
     return agents
 

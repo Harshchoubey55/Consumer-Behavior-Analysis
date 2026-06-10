@@ -6,13 +6,14 @@ export const runtime = 'nodejs';
 /**
  * POST /api/score
  *
- * Real-time in-session risk scoring + randomized intervention assignment.
+ * Real-time in-session risk scoring + contextual intervention assignment.
  * Called by the storefront tracker as events accumulate in a session.
  *
  * Body: {
  *   session_id: string,
  *   event_sequence: string[],
  *   timing_deltas_ms: number[],
+ *   intent_vector?: number[],       // [urgency, discovery, price_sensitivity, decisiveness, comparison_depth]
  *   raw_events?: { event_type: string; page_type?: string }[],
  *   latest_context?: object,
  * }
@@ -87,15 +88,143 @@ async function getMatrix() {
   return { matrix, convRates };
 }
 
-// ─── Fixed-Probability Intervention Assignment ─────────────────────
-// A/B/C test with known propensities (makes IPW valid)
-// NONE = 50%, COMPARE_MATRIX = 25%, PRICE_REFRAME = 25%
+// ─── Thompson Sampling Contextual Bandit ────────────────────────────
+// Replaces fixed-probability A/B/C with adaptive arm selection.
+// Reads Beta(α, β) parameters from bandit_arms table, samples, selects best arm.
 
-function assignArm(): { arm: string; propensity: number } {
-  const r = Math.random();
-  if (r < 0.50) return { arm: 'NONE', propensity: 0.50 };
-  if (r < 0.75) return { arm: 'COMPARE_MATRIX', propensity: 0.25 };
-  return { arm: 'PRICE_REFRAME', propensity: 0.25 };
+const INTENT_DIMS = ['urgency', 'discovery', 'price_sensitivity', 'decisiveness', 'comparison_depth'];
+const ARMS = ['NONE', 'COMPARE_MATRIX', 'PRICE_REFRAME'];
+
+/**
+ * Derive a context bucket from the intent vector and device type.
+ * Format: "{dominant_intent}_{risk_tier}" — keeps bucket count manageable.
+ */
+function deriveContextBucket(intentVector: number[] | undefined, riskTier: string): string {
+  if (!intentVector || intentVector.length < 5) return `default_${riskTier}`;
+
+  // Find the dominant intent dimension
+  let maxIdx = 0;
+  let maxVal = intentVector[0];
+  for (let i = 1; i < intentVector.length; i++) {
+    if (intentVector[i] > maxVal) {
+      maxVal = intentVector[i];
+      maxIdx = i;
+    }
+  }
+  return `${INTENT_DIMS[maxIdx]}_${riskTier}`;
+}
+
+/**
+ * Sample from Beta distribution using Jöhnk's algorithm.
+ * Pure JS — no external dependencies needed.
+ */
+function sampleBeta(alpha: number, beta: number): number {
+  // Use gamma sampling: Beta(a,b) = Gamma(a) / (Gamma(a) + Gamma(b))
+  const ga = sampleGamma(alpha);
+  const gb = sampleGamma(beta);
+  return ga / (ga + gb + 1e-10);
+}
+
+function sampleGamma(shape: number): number {
+  // Marsaglia and Tsang's method for shape >= 1
+  if (shape < 1) {
+    return sampleGamma(shape + 1) * Math.pow(Math.random(), 1 / shape);
+  }
+  const d = shape - 1 / 3;
+  const c = 1 / Math.sqrt(9 * d);
+  while (true) {
+    let x: number, v: number;
+    do {
+      x = randn();
+      v = 1 + c * x;
+    } while (v <= 0);
+    v = v * v * v;
+    const u = Math.random();
+    if (u < 1 - 0.0331 * (x * x) * (x * x)) return d * v;
+    if (Math.log(u) < 0.5 * x * x + d * (1 - v + Math.log(v))) return d * v;
+  }
+}
+
+function randn(): number {
+  // Box-Muller transform
+  const u1 = Math.random();
+  const u2 = Math.random();
+  return Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
+}
+
+/**
+ * Select intervention arm using Thompson Sampling.
+ * Falls back to uniform random if bandit_arms table is empty.
+ */
+async function selectArmThompson(
+  contextBucket: string
+): Promise<{ arm: string; propensity: number }> {
+  try {
+    const rows = await query<{
+      arm_name: string;
+      alpha: string;
+      beta: string;
+    }>(`
+      SELECT arm_name, alpha, beta FROM bandit_arms
+      WHERE context_bucket = $1
+    `, [contextBucket]);
+
+    if (rows.length === 0) {
+      // No data for this context — try the default bucket
+      const defaultRows = await query<{
+        arm_name: string;
+        alpha: string;
+        beta: string;
+      }>(`
+        SELECT arm_name, alpha, beta FROM bandit_arms
+        WHERE context_bucket = 'default'
+      `);
+
+      if (defaultRows.length === 0) {
+        // Cold start: uniform random assignment (same as original A/B/C)
+        const r = Math.random();
+        if (r < 0.50) return { arm: 'NONE', propensity: 0.50 };
+        if (r < 0.75) return { arm: 'COMPARE_MATRIX', propensity: 0.25 };
+        return { arm: 'PRICE_REFRAME', propensity: 0.25 };
+      }
+
+      return sampleFromRows(defaultRows);
+    }
+
+    return sampleFromRows(rows);
+  } catch {
+    // DB error — fallback to uniform random
+    const r = Math.random();
+    if (r < 0.50) return { arm: 'NONE', propensity: 0.50 };
+    if (r < 0.75) return { arm: 'COMPARE_MATRIX', propensity: 0.25 };
+    return { arm: 'PRICE_REFRAME', propensity: 0.25 };
+  }
+}
+
+function sampleFromRows(rows: { arm_name: string; alpha: string; beta: string }[]): {
+  arm: string;
+  propensity: number;
+} {
+  // Sample θ ~ Beta(α, β) for each arm, pick highest
+  let bestArm = rows[0].arm_name;
+  let bestSample = -1;
+  const samples: Record<string, number> = {};
+
+  for (const row of rows) {
+    const theta = sampleBeta(parseFloat(row.alpha), parseFloat(row.beta));
+    samples[row.arm_name] = theta;
+    if (theta > bestSample) {
+      bestSample = theta;
+      bestArm = row.arm_name;
+    }
+  }
+
+  // Compute propensity: P(this arm was selected) ≈ its sample / sum of all samples
+  // This is an approximation; exact propensity would require Monte Carlo
+  const total = Object.values(samples).reduce((s, v) => s + v, 0);
+  const propensity = total > 0 ? samples[bestArm] / total : 1 / rows.length;
+
+  return { arm: bestArm, propensity: Math.round(propensity * 10000) / 10000 };
 }
 
 // ─── Markov Forward Conversion Probability ────────────────────────
@@ -198,7 +327,7 @@ function scoreSequence(
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
-    const { session_id, event_sequence, timing_deltas_ms, raw_events, latest_context } = body;
+    const { session_id, event_sequence, timing_deltas_ms, raw_events, latest_context, intent_vector } = body;
 
     // Accept either pre-processed state sequences or raw events
     let states: string[] = event_sequence || [];
@@ -246,8 +375,9 @@ export async function POST(req: NextRequest) {
       };
     }
 
-    // ─── Fixed-Probability Randomized Intervention Assignment ───
-    const { arm: intervention, propensity } = assignArm();
+    // ─── Thompson Sampling Contextual Intervention ──────────────────
+    const contextBucket = deriveContextBucket(intent_vector, result.risk_tier);
+    const { arm: intervention, propensity } = await selectArmThompson(contextBucket);
     
     // Merge intervention into result
     const finalResult = { ...result, intervention };
@@ -255,15 +385,19 @@ export async function POST(req: NextRequest) {
     // Log to DB asynchronously (don't await — don't block response)
     if (session_id) {
       query(`
-        INSERT INTO session_risk_log (session_id, risk_score, risk_tier, sequence_so_far, scored_at)
-        VALUES ($1, $2, $3, $4, NOW())
-      `, [session_id, finalResult.risk_score, finalResult.risk_tier, deduped]).catch(() => {});
+        INSERT INTO session_risk_log (session_id, risk_score, risk_tier, sequence_so_far, intent_vector, scored_at)
+        VALUES ($1, $2, $3, $4, $5, NOW())
+      `, [session_id, finalResult.risk_score, finalResult.risk_tier, deduped,
+          intent_vector || null]).catch(() => {});
       
-      // Always log intervention assignment (including NONE for control)
+      // Always log intervention assignment with context bucket for bandit learning
       query(`
-        INSERT INTO intervention_logs (session_id, assigned_arm, propensity, context_state)
-        VALUES ($1, $2, $3, $4)
-      `, [session_id, intervention, propensity, latest_context ? JSON.stringify(latest_context) : null]).catch(() => {});
+        INSERT INTO intervention_logs (session_id, assigned_arm, propensity, context_state, context_bucket, intent_vector)
+        VALUES ($1, $2, $3, $4, $5, $6)
+      `, [session_id, intervention, propensity,
+          latest_context ? JSON.stringify(latest_context) : null,
+          contextBucket,
+          intent_vector || null]).catch(() => {});
     }
 
     return NextResponse.json(finalResult, {

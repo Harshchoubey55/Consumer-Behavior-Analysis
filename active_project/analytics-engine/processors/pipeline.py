@@ -22,7 +22,6 @@ Agents (in dependency order):
   10. AnomalyDetectionAgent  — Markov log-probability flagging
   11. PhenotypeAgent         — K-Means behavioral archetypes (full)
   12. EvaluationAgent        — ML model evaluation (full)
-  13. FedAvgAgent            — FedAvg gradient aggregation (full)
 
 Usage:
   python pipeline.py --mode=full          # all agents including ML
@@ -32,12 +31,17 @@ Usage:
 import os
 import sys
 import argparse
+import json
 import logging
+import signal
+import threading
+import time
 from datetime import datetime
 
 import psycopg2
 import psycopg2.extras
 import numpy as np
+import redis
 
 logging.basicConfig(
     level=logging.INFO,
@@ -50,6 +54,7 @@ DATABASE_URL = os.getenv(
     "DATABASE_URL",
     "postgresql://postgres:postgres@localhost:5432/analytics_db"
 )
+REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379")
 
 
 def get_conn():
@@ -63,49 +68,55 @@ def get_conn():
 def refresh_sessions(conn):
     log.info("Refreshing sessions...")
     with conn.cursor() as cur:
-        cur.execute("""
-            INSERT INTO sessions (
-              session_id, user_id, started_at, ended_at, duration_seconds,
-              event_count, page_view_count, product_view_count, search_count,
-              cart_add_count, checkout_started, checkout_completed,
-              max_checkout_step, device_type, entry_page, exit_page,
-              is_bounce, converted
-            )
-            SELECT
-              session_id,
-              MAX(user_id),
-              MIN(client_ts),
-              MAX(client_ts),
-              GREATEST(EXTRACT(EPOCH FROM (MAX(client_ts) - MIN(client_ts)))::INTEGER, 0),
-              COUNT(*),
-              COUNT(*) FILTER (WHERE event_type = 'page_view'),
-              COUNT(*) FILTER (WHERE event_type = 'product_view'),
-              COUNT(*) FILTER (WHERE event_type = 'search'),
-              COUNT(*) FILTER (WHERE event_type = 'add_to_cart'),
-              BOOL_OR(event_type = 'checkout_step'),
-              BOOL_OR(event_type = 'purchase'),
-              COALESCE(MAX(checkout_step), 0),
-              MAX(device_type),
-              (ARRAY_AGG(page_url ORDER BY client_ts ASC))[1],
-              (ARRAY_AGG(page_url ORDER BY client_ts DESC))[1],
-              COUNT(DISTINCT COALESCE(page_url,'')) <= 1,
-              BOOL_OR(event_type = 'purchase')
-            FROM raw_events
-            GROUP BY session_id
-            ON CONFLICT (session_id) DO UPDATE SET
-              ended_at           = EXCLUDED.ended_at,
-              duration_seconds   = EXCLUDED.duration_seconds,
-              event_count        = EXCLUDED.event_count,
-              page_view_count    = EXCLUDED.page_view_count,
-              product_view_count = EXCLUDED.product_view_count,
-              search_count       = EXCLUDED.search_count,
-              cart_add_count     = EXCLUDED.cart_add_count,
-              checkout_started   = EXCLUDED.checkout_started,
-              checkout_completed = EXCLUDED.checkout_completed,
-              max_checkout_step  = EXCLUDED.max_checkout_step,
-              converted          = EXCLUDED.converted,
-              updated_at         = NOW()
-        """)
+        # Advisory lock prevents the API score endpoint from reading
+        # partially-updated session rows during this full-table UPSERT.
+        cur.execute("SELECT pg_advisory_lock(1001)")
+        try:
+            cur.execute("""
+                INSERT INTO sessions (
+                  session_id, user_id, started_at, ended_at, duration_seconds,
+                  event_count, page_view_count, product_view_count, search_count,
+                  cart_add_count, checkout_started, checkout_completed,
+                  max_checkout_step, device_type, entry_page, exit_page,
+                  is_bounce, converted
+                )
+                SELECT
+                  session_id,
+                  MAX(user_id),
+                  MIN(client_ts),
+                  MAX(client_ts),
+                  GREATEST(EXTRACT(EPOCH FROM (MAX(client_ts) - MIN(client_ts)))::INTEGER, 0),
+                  COUNT(*),
+                  COUNT(*) FILTER (WHERE event_type = 'page_view'),
+                  COUNT(*) FILTER (WHERE event_type = 'product_view'),
+                  COUNT(*) FILTER (WHERE event_type = 'search'),
+                  COUNT(*) FILTER (WHERE event_type = 'add_to_cart'),
+                  BOOL_OR(event_type = 'checkout_step'),
+                  BOOL_OR(event_type = 'purchase'),
+                  COALESCE(MAX(checkout_step), 0),
+                  MAX(device_type),
+                  (ARRAY_AGG(page_url ORDER BY client_ts ASC))[1],
+                  (ARRAY_AGG(page_url ORDER BY client_ts DESC))[1],
+                  COUNT(DISTINCT COALESCE(page_url,'')) <= 1,
+                  BOOL_OR(event_type = 'purchase')
+                FROM raw_events
+                GROUP BY session_id
+                ON CONFLICT (session_id) DO UPDATE SET
+                  ended_at           = EXCLUDED.ended_at,
+                  duration_seconds   = EXCLUDED.duration_seconds,
+                  event_count        = EXCLUDED.event_count,
+                  page_view_count    = EXCLUDED.page_view_count,
+                  product_view_count = EXCLUDED.product_view_count,
+                  search_count       = EXCLUDED.search_count,
+                  cart_add_count     = EXCLUDED.cart_add_count,
+                  checkout_started   = EXCLUDED.checkout_started,
+                  checkout_completed = EXCLUDED.checkout_completed,
+                  max_checkout_step  = EXCLUDED.max_checkout_step,
+                  converted          = EXCLUDED.converted,
+                  updated_at         = NOW()
+            """)
+        finally:
+            cur.execute("SELECT pg_advisory_unlock(1001)")
     conn.commit()
     log.info("Sessions refreshed.")
 
@@ -598,10 +609,141 @@ def _run_pipeline_sequential(mode: str = "incremental"):
         conn.close()
 
 
+# ─────────────────────────────────────────────
+# SERVICE MODE — event-driven pipeline
+# ─────────────────────────────────────────────
+
+_shutdown_event = threading.Event()
+
+
+def _signal_handler(signum, frame):
+    """Handle SIGTERM/SIGINT for graceful shutdown of service mode."""
+    sig_name = signal.Signals(signum).name
+    log.info("Received %s — initiating graceful shutdown.", sig_name)
+    _shutdown_event.set()
+
+
+def run_service_mode():
+    """
+    Service mode (Phase 1.2): runs the event consumer in a background
+    daemon thread AND subscribes to Redis ``pipeline:trigger`` for
+    event-driven incremental pipeline runs.
+
+    Trigger conditions (any one is sufficient):
+      - has_purchases == true
+      - has_session_ends == true
+      - batch_size >= 200
+
+    Safeguards:
+      - 30-second cooldown between pipeline runs to prevent thrashing.
+      - Fallback incremental run every 900 s (15 min) even without triggers.
+      - Graceful shutdown on SIGTERM / SIGINT.
+    """
+    COOLDOWN_S = 30
+    FALLBACK_INTERVAL_S = 900  # 15 minutes
+
+    # Register signal handlers for graceful shutdown
+    signal.signal(signal.SIGTERM, _signal_handler)
+    signal.signal(signal.SIGINT, _signal_handler)
+
+    # ── Start the event consumer in a daemon thread ──────────────────
+    sys.path.insert(0, os.path.dirname(__file__))
+    from event_consumer import run_consumer
+
+    consumer_thread = threading.Thread(target=run_consumer, daemon=True, name="event-consumer")
+    consumer_thread.start()
+    log.info("Event consumer thread started.")
+
+    # ── Subscribe to pipeline trigger channel ────────────────────────
+    r = redis.Redis.from_url(REDIS_URL, decode_responses=True)
+    pubsub = r.pubsub()
+    pubsub.subscribe("pipeline:trigger")
+    log.info("Subscribed to 'pipeline:trigger' channel.")
+
+    last_run_time = 0.0  # monotonic timestamp of last pipeline run
+
+    def _should_trigger(msg_data):
+        """Decide if a trigger message warrants a pipeline run."""
+        try:
+            payload = json.loads(msg_data)
+        except (json.JSONDecodeError, TypeError):
+            return False
+        if payload.get("has_purchases"):
+            return True
+        if payload.get("has_session_ends"):
+            return True
+        if (payload.get("batch_size") or 0) >= 200:
+            return True
+        return False
+
+    def _run_incremental_if_cooled():
+        """Run an incremental pipeline if we're past the cooldown window."""
+        nonlocal last_run_time
+        now = time.monotonic()
+        elapsed = now - last_run_time
+        if elapsed < COOLDOWN_S:
+            log.debug(
+                "Pipeline cooldown active (%.1fs remaining). Skipping.",
+                COOLDOWN_S - elapsed,
+            )
+            return
+        log.info("Running incremental pipeline (event-triggered).")
+        try:
+            run_pipeline("incremental")
+        except Exception as e:
+            log.error("Incremental pipeline failed: %s", e, exc_info=True)
+        last_run_time = time.monotonic()
+
+    log.info("Service mode active. Waiting for triggers...")
+
+    while not _shutdown_event.is_set():
+        try:
+            # get_message with a short timeout so we can check the fallback timer
+            message = pubsub.get_message(ignore_subscribe_messages=True, timeout=1.0)
+
+            if message and message.get("type") == "message":
+                data = message.get("data", "")
+                if _should_trigger(data):
+                    _run_incremental_if_cooled()
+
+            # Fallback: run incremental every FALLBACK_INTERVAL_S regardless
+            if (time.monotonic() - last_run_time) >= FALLBACK_INTERVAL_S:
+                log.info("Running fallback incremental pipeline (15-min timer).")
+                try:
+                    run_pipeline("incremental")
+                except Exception as e:
+                    log.error("Fallback incremental pipeline failed: %s", e, exc_info=True)
+                last_run_time = time.monotonic()
+
+        except redis.exceptions.ConnectionError as e:
+            log.error("Redis connection lost in service mode: %s — reconnecting in 5s.", e)
+            time.sleep(5)
+            try:
+                pubsub = r.pubsub()
+                pubsub.subscribe("pipeline:trigger")
+            except Exception:
+                pass
+        except Exception as e:
+            log.error("Service mode error: %s", e, exc_info=True)
+            time.sleep(1)
+
+    # ── Graceful shutdown ────────────────────────────────────────────
+    log.info("Service mode shutting down.")
+    try:
+        pubsub.unsubscribe()
+        pubsub.close()
+    except Exception:
+        pass
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", default="incremental",
-                        choices=["incremental", "full"])
+                        choices=["incremental", "full", "service"])
     args = parser.parse_args()
-    run_pipeline(args.mode)
+
+    if args.mode == "service":
+        run_service_mode()
+    else:
+        run_pipeline(args.mode)
 

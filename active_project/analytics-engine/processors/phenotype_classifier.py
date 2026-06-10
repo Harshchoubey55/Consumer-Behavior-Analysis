@@ -1,10 +1,19 @@
 """
 phenotype_classifier.py
 ========================
-Behavioral Phenotype Discovery — Restored from v5, enhanced with:
-  - Dynamic archetype naming from centroid feature values (not hard-coded)
-  - Cross-session behavioral drift tracking
-  - Price sensitivity calibration per phenotype
+Intent-Based Behavioral Clustering (v3.0)
+
+Replaces the rigid archetype-based phenotyping (v2.0) with adaptive
+clustering on real-time intent vectors collected from the client side.
+
+Instead of assigning static labels like "COMPARISON_SHOPPER" from
+session-aggregate features every 15 minutes, this agent now clusters
+the 5-dimensional intent vectors that the storefront calculates in
+real-time: [urgency, discovery, price_sensitivity, decisiveness,
+comparison_depth].
+
+The result is fluid "intent clusters" that shift as user behavior
+evolves — not a rigid demographic box.
 
 Research grounding:
   Shiv & Fedorikhin (1999): cognitive load affects decision style
@@ -12,8 +21,8 @@ Research grounding:
   Ariely (2003): predictably irrational decision patterns cluster
 
 The research question:
-  "Do distinct, statistically separable behavioral phenotypes emerge
-   from unsupervised clustering of decision context features, and do
+  "Do distinct, statistically separable behavioral intent clusters emerge
+   from unsupervised clustering of real-time intent vectors, and do
    conversion rates differ significantly across them?"
 
 Output tables:
@@ -44,29 +53,23 @@ except ImportError:
 from agent_base import BaseAgent, InsufficientDataError
 
 
-# ── Feature set for phenotype clustering ────────────────────────────────────
-# These map directly to the session_context_summary + decision_contexts tables
+# ── Intent Vector dimensions ────────────────────────────────────────────────
+# These match the 5D vector computed in the storefront's local_model.ts
 
-PHENOTYPE_FEATURES = [
-    "avg_prior_views_at_decision",   # comparison depth
-    "avg_price_vs_median_pct",       # price sensitivity orientation
-    "avg_scroll_depth_pct",          # engagement depth
-    "total_products_viewed",         # breadth of browsing
-    "unique_categories_viewed",      # diversity of interest
-    "avg_prior_cart_adds",           # decisiveness
-    "avg_session_dur_s",             # session intensity
-    "avg_searches",                  # search-driven vs browse-driven
+INTENT_VECTOR_DIMS = [
+    "urgency",
+    "discovery",
+    "price_sensitivity",
+    "decisiveness",
+    "comparison_depth",
 ]
 
 FEATURE_DISPLAY_NAMES = {
-    "avg_prior_views_at_decision":  "comparison depth",
-    "avg_price_vs_median_pct":      "price position",
-    "avg_scroll_depth_pct":         "scroll depth",
-    "total_products_viewed":        "browsing breadth",
-    "unique_categories_viewed":     "category diversity",
-    "avg_prior_cart_adds":          "decisiveness",
-    "avg_session_dur_s":            "session duration",
-    "avg_searches":                 "search intensity",
+    "urgency":           "urgency",
+    "discovery":         "exploration breadth",
+    "price_sensitivity": "price consciousness",
+    "decisiveness":      "decisiveness",
+    "comparison_depth":  "comparison depth",
 }
 
 
@@ -74,22 +77,17 @@ FEATURE_DISPLAY_NAMES = {
 
 def _name_phenotype_dynamically(centroid: np.ndarray, feature_names: List[str]) -> Tuple[str, str]:
     """
-    Assign a name to a cluster based on which features have the highest
-    z-score deviation from zero. Returns (human_name, archetype_code).
+    Assign a name to a cluster based on which intent vector dimension has
+    the highest centroid value. Returns (human_name, archetype_code).
 
-    This replaces the greedy hard-coded names from v5 with a data-driven
-    approach: the dominant behavioral signal gives the phenotype its name.
+    This replaces the old session-feature-based naming with intent-driven labels.
     """
-    # Map feature index → human signal name
     signals = {
-        "avg_prior_views_at_decision":  ("Comparison Shopper", "COMPARISON_SHOPPER",  -1),  # high = deliberate
-        "avg_price_vs_median_pct":      ("Price-Sensitive",    "PRICE_SENSITIVE",      -1),  # low = deal-seeking
-        "avg_scroll_depth_pct":         ("Deep Researcher",    "DEEP_RESEARCHER",       1),  # high = engaged
-        "total_products_viewed":        ("Broad Explorer",     "BROAD_EXPLORER",        1),  # high = wide search
-        "unique_categories_viewed":     ("Category Hopper",    "CATEGORY_HOPPER",       1),  # high = no focus
-        "avg_prior_cart_adds":          ("Intent-Driven",      "INTENT_DRIVEN",         1),  # high = decisive
-        "avg_session_dur_s":            ("Deliberate Researcher", "DELIBERATE_RESEARCHER", 1), # high = careful
-        "avg_searches":                 ("Search-Driven",      "SEARCH_DRIVEN",         1),  # high = keyword intent
+        "urgency":           ("Urgent Buyer",       "URGENT_BUYER",       1),
+        "discovery":         ("Explorer",           "EXPLORER",           1),
+        "price_sensitivity": ("Price-Conscious",    "PRICE_CONSCIOUS",    1),
+        "decisiveness":      ("Decisive Shopper",   "DECISIVE_SHOPPER",   1),
+        "comparison_depth":  ("Comparison Shopper", "COMPARISON_SHOPPER", 1),
     }
 
     best_signal_strength = -float("inf")
@@ -100,14 +98,13 @@ def _name_phenotype_dynamically(centroid: np.ndarray, feature_names: List[str]) 
         if feat not in signals:
             continue
         human, code, direction = signals[feat]
-        # Signal strength = abs(centroid value) × direction alignment
+        # Signal strength = centroid value × direction
         strength = centroid[i] * direction
         if strength > best_signal_strength:
             best_signal_strength = strength
             best_name = human
             best_code = code
 
-    # Add qualifying adjective for conversion context
     return best_name, best_code
 
 
@@ -141,18 +138,19 @@ def _select_k(X_scaled: np.ndarray, k_range: range = range(2, 7)) -> Tuple[int, 
 
 class PhenotypeAgent(BaseAgent):
     """
-    Behavioral Phenotype Discovery via K-Means clustering.
+    Intent-Based Behavioral Clustering via K-Means.
 
-    Inputs:  session_context_summary, decision_contexts
+    Inputs:  session_risk_log (intent vectors), sessions (conversion labels)
     Outputs: phenotype_profiles, session_phenotypes, user_behavioral_drift
     """
     name = "PhenotypeAgent"
     description = (
-        "Discovers behavioral archetypes via unsupervised K-Means clustering "
-        "of decision context features. Validates with one-way ANOVA. "
-        "Tracks cross-session drift in user behavioral style."
+        "Clusters user sessions by real-time intent vectors (urgency, discovery, "
+        "price_sensitivity, decisiveness, comparison_depth) using K-Means. "
+        "Validates cluster separation with one-way ANOVA on conversion rates. "
+        "Tracks cross-session behavioral drift."
     )
-    version = "2.0"  # v1 was v5's static naming; v2 uses dynamic naming
+    version = "3.0"
     dependencies = ["ContextAnalysisAgent", "UserFeatureAgent"]
 
     def run(self, conn) -> Tuple[int, Dict]:
@@ -160,45 +158,56 @@ class PhenotypeAgent(BaseAgent):
             raise InsufficientDataError("scikit-learn not installed — phenotype clustering unavailable.")
 
         run_id = str(uuid.uuid4())
-        log.info(f"[PhenotypeAgent] Starting phenotype discovery | sub-run-id={run_id}")
+        log.info(f"[PhenotypeAgent] Starting intent-based clustering | sub-run-id={run_id}")
 
-        # ── 1. Load session features ─────────────────────────────────────
+        # ── 1. Load intent vectors from session_risk_log ─────────────────
         with conn.cursor() as cur:
             cur.execute("""
                 SELECT
-                    scs.session_id,
-                    COALESCE(scs.avg_prior_views_at_decision, 0)   AS avg_prior_views_at_decision,
-                    COALESCE(scs.avg_price_vs_median_pct, 0)        AS avg_price_vs_median_pct,
-                    COALESCE(scs.avg_scroll_depth_pct, 0)           AS avg_scroll_depth_pct,
-                    COALESCE(scs.total_products_viewed, 0)          AS total_products_viewed,
-                    COALESCE(scs.unique_categories_viewed, 0)       AS unique_categories_viewed,
-                    COALESCE(AVG(dc.prior_cart_adds), 0)            AS avg_prior_cart_adds,
-                    COALESCE(s.duration_seconds, 0)                 AS avg_session_dur_s,
-                    COALESCE(s.search_count, 0)                     AS avg_searches,
-                    COALESCE(s.converted, FALSE)                    AS converted,
-                    COALESCE(s.user_id, s.session_id)               AS user_id
-                FROM session_context_summary scs
-                LEFT JOIN sessions s ON s.session_id = scs.session_id
-                LEFT JOIN decision_contexts dc ON dc.session_id = scs.session_id
-                WHERE scs.total_products_viewed > 0
-                GROUP BY scs.session_id, scs.avg_prior_views_at_decision,
-                         scs.avg_price_vs_median_pct, scs.avg_scroll_depth_pct,
-                         scs.total_products_viewed, scs.unique_categories_viewed,
-                         s.duration_seconds, s.search_count, s.converted,
-                         s.user_id
+                    srl.session_id,
+                    srl.intent_vector,
+                    COALESCE(s.converted, FALSE) AS converted,
+                    COALESCE(s.user_id, s.session_id) AS user_id
+                FROM (
+                    -- Get the latest intent vector per session
+                    SELECT DISTINCT ON (session_id)
+                        session_id, intent_vector
+                    FROM session_risk_log
+                    WHERE intent_vector IS NOT NULL
+                    ORDER BY session_id, scored_at DESC
+                ) srl
+                LEFT JOIN sessions s ON s.session_id = srl.session_id
+                WHERE srl.intent_vector IS NOT NULL
             """)
             rows = cur.fetchall()
 
         if len(rows) < 10:
             raise InsufficientDataError(
-                f"Only {len(rows)} sessions with context data. "
+                f"Only {len(rows)} sessions with intent vectors. "
                 "Need ≥10 for meaningful clustering. Collect more user data first."
             )
 
         session_ids = [r["session_id"] for r in rows]
         user_ids    = [r["user_id"] for r in rows]
         converted   = np.array([bool(r["converted"]) for r in rows])
-        X = np.array([[float(r[f] or 0) for f in PHENOTYPE_FEATURES] for r in rows])
+
+        # Parse intent vectors — they're stored as float[] in Postgres
+        X = np.array([
+            [float(v) for v in (r["intent_vector"] or [0.5]*5)]
+            for r in rows
+        ])
+
+        # Validate dimensions
+        if X.shape[1] != len(INTENT_VECTOR_DIMS):
+            log.warning(
+                f"[PhenotypeAgent] Expected {len(INTENT_VECTOR_DIMS)} dims, "
+                f"got {X.shape[1]}. Padding/truncating."
+            )
+            if X.shape[1] < len(INTENT_VECTOR_DIMS):
+                pad = np.full((X.shape[0], len(INTENT_VECTOR_DIMS) - X.shape[1]), 0.5)
+                X = np.hstack([X, pad])
+            else:
+                X = X[:, :len(INTENT_VECTOR_DIMS)]
 
         # ── 2. Standardize ────────────────────────────────────────────────
         scaler = StandardScaler()
@@ -215,7 +224,7 @@ class PhenotypeAgent(BaseAgent):
         labels = km.fit_predict(X_scaled)
         centroids = scaler.inverse_transform(km.cluster_centers_)
 
-        # ── 5. ANOVA: do conversion rates differ across phenotypes? ────────
+        # ── 5. ANOVA: do conversion rates differ across clusters? ──────────
         conv_groups = [converted[labels == k].astype(float) for k in range(best_k)
                        if (labels == k).sum() >= 2]
         if len(conv_groups) >= 2:
@@ -234,7 +243,7 @@ class PhenotypeAgent(BaseAgent):
         seen_codes: Dict[str, int] = {}
 
         for k in range(best_k):
-            name, code = _name_phenotype_dynamically(centroids[k], PHENOTYPE_FEATURES)
+            name, code = _name_phenotype_dynamically(centroids[k], INTENT_VECTOR_DIMS)
             # Deduplicate if same code appears for multiple clusters
             if code in seen_codes:
                 seen_codes[code] += 1
@@ -253,6 +262,7 @@ class PhenotypeAgent(BaseAgent):
                 conv_rate_k = float(converted[mask].mean()) if n_k > 0 else 0.0
                 c = centroids[k]
 
+                # Map intent vector dims to the existing DB columns
                 cur.execute("""
                     INSERT INTO phenotype_profiles (
                         run_id, cluster_k, phenotype_index, phenotype_name, archetype_code,
@@ -269,20 +279,19 @@ class PhenotypeAgent(BaseAgent):
                 """, (
                     run_id, best_k, k, phenotype_names[k], phenotype_codes[k],
                     n_k, round(conv_rate_k, 6),
-                    round(float(c[0]), 4),  # avg_prior_views
-                    round(float(c[5]), 4),  # avg_cart_adds
-                    round(float(c[7]), 4),  # avg_searches
-                    round(float(c[6]), 4),  # avg_session_dur_s
-                    round(float(c[1]), 4),  # avg_price_vs_median
-                    round(float(c[2]), 4),  # avg_scroll_depth
-                    round(float(c[4]), 4),  # unique_categories → same_cat_views proxy
+                    round(float(c[0]), 4),  # urgency → avg_prior_views (repurposed column)
+                    round(float(c[3]), 4),  # decisiveness → avg_cart_adds (repurposed)
+                    round(float(c[4]), 4),  # comparison_depth → avg_searches (repurposed)
+                    round(float(c[1]), 4),  # discovery → avg_session_dur_s (repurposed)
+                    round(float(c[2]), 4),  # price_sensitivity → avg_price_vs_median (repurposed)
+                    0.0,  # not applicable — intent vectors don't have scroll_depth directly
+                    0.0,  # not applicable
                     round(float(f_stat), 6), round(float(p_val), 8), anova_significant,
                     round(float(best_silhouette), 6),
                 ))
 
         # ── 8. Write session_phenotypes ────────────────────────────────────
-        # Confidence = 1 - normalized distance to centroid
-        distances = km.transform(X_scaled)  # shape (n, k)
+        distances = km.transform(X_scaled)
         dist_to_assigned = distances[np.arange(len(labels)), labels]
         max_dist = dist_to_assigned.max() or 1.0
         confidences = 1.0 - (dist_to_assigned / max_dist)
@@ -340,9 +349,8 @@ def _compute_behavioral_drift(
 ):
     """
     For each user with multiple sessions, detect behavioral drift:
-    did their archetype assignment change across sessions?
+    did their intent cluster assignment change across sessions?
     """
-    # Group by user_id, order by session start time
     with conn.cursor() as cur:
         cur.execute("""
             SELECT session_id, user_id, started_at
@@ -352,7 +360,6 @@ def _compute_behavioral_drift(
         """, (session_ids,))
         session_rows = cur.fetchall()
 
-    # Build: user → [(session_id, started_at, label_index)]
     from collections import defaultdict
     user_sessions: Dict[str, list] = defaultdict(list)
     sid_to_label = {sid: labels[i] for i, sid in enumerate(session_ids)}

@@ -20,13 +20,40 @@ Usage (via Orchestrator):
 """
 
 import logging
+import os
 import time
 from abc import ABC, abstractmethod
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 import uuid
 
+import redis as redis_client
+
 log = logging.getLogger(__name__)
+
+DATABASE_URL = os.getenv(
+    "DATABASE_URL",
+    "postgresql://postgres:postgres@localhost:5432/analytics_db"
+)
+REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379")
+
+# ── Redis singleton for distributed locking ──────────────────────────
+_redis = None
+
+
+def _get_redis():
+    """Return a module-level Redis connection singleton. Returns None on failure."""
+    global _redis
+    if _redis is not None:
+        return _redis
+    try:
+        _redis = redis_client.Redis.from_url(REDIS_URL, decode_responses=True)
+        _redis.ping()
+        return _redis
+    except Exception as e:
+        log.warning("Redis unavailable for distributed locking: %s", e)
+        _redis = None
+        return None
 
 
 class AgentStatus:
@@ -137,8 +164,34 @@ class BaseAgent(ABC):
     def execute(self, conn) -> bool:
         """
         Called by the Orchestrator. Wraps run() with timing, logging, error handling.
+        Acquires a distributed Redis lock to prevent concurrent execution of the
+        same agent (e.g. when cron and event triggers overlap). If Redis is
+        unavailable the lock is skipped (backward-compatible local dev).
         Returns True if completed successfully, False otherwise.
         """
+        lock_key = f"agent_lock:{self.name}"
+        lock_value = self.run_id or str(uuid.uuid4())
+        r = _get_redis()
+        lock_acquired = False
+
+        # ── Try to acquire distributed lock ──────────────────────────
+        if r is not None:
+            try:
+                lock_acquired = r.set(lock_key, lock_value, nx=True, ex=300)
+                if not lock_acquired:
+                    log.warning(
+                        "[%s] Another instance holds the lock (%s). Skipping this run.",
+                        self.name, lock_key,
+                    )
+                    return True  # treat as no-op, not failure
+            except Exception as e:
+                log.warning(
+                    "[%s] Redis lock acquisition failed: %s — proceeding without lock.",
+                    self.name, e,
+                )
+        else:
+            log.debug("[%s] Redis unavailable — running without distributed lock.", self.name)
+
         log.info(f"[{self.name}] Starting...")
         self.status = AgentStatus.RUNNING
         self._log_start(conn)
@@ -164,6 +217,16 @@ class BaseAgent(ABC):
             self._log_failure(conn, str(e))
             log.error(f"[{self.name}] FAILED: {e}", exc_info=True)
             return False
+
+        finally:
+            # ── Release distributed lock ─────────────────────────────
+            if r is not None and lock_acquired:
+                try:
+                    # Only release if we still own the lock (compare-and-delete)
+                    if r.get(lock_key) == lock_value:
+                        r.delete(lock_key)
+                except Exception as e:
+                    log.warning("[%s] Failed to release Redis lock: %s", self.name, e)
 
     def skip(self, conn, reason: str):
         """Mark agent as skipped without attempting to run."""

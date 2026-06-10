@@ -1,19 +1,22 @@
 /**
  * Consumer Behavior Tracker
+ * =========================
  * Captures user interactions and sends them to the analytics ingestion API.
  * Runs client-side only. Uses batching + localStorage queue for reliability.
  *
- * FedAvg Integration:
- * - Initializes a client-side logistic regression from the global model weights.
- * - Accumulates (features, label) samples as the user browses product pages.
- * - On session end (beforeunload), computes Δw and sends a sparse gradient delta.
- * - Raw events are NEVER sent to the FedAvg endpoint — only the gradient vector.
+ * Intent Vector Integration:
+ * - Computes a real-time 5D intent vector from session signals.
+ * - The vector captures fluid behavioral state: urgency, discovery,
+ *   price_sensitivity, decisiveness, comparison_depth.
+ * - Passed to /api/score on every state change for contextual intervention.
+ * - No gradients exchanged, no model weights uploaded.
  */
-import { localModel, initGlobalModel } from './local_model';
+import { intentCalculator, type IntentVector, type SessionSignals } from './local_model';
+import { zkSegments } from './zk_segments';
 
-// Initialize global model weights asynchronously on load (non-blocking)
+// Initialize ZK segment tracking on load
 if (typeof window !== 'undefined') {
-  initGlobalModel().catch(() => {/* graceful degradation */});
+  zkSegments.init();
 }
 
 const ANALYTICS_API = process.env.NEXT_PUBLIC_ANALYTICS_API_URL || 'http://localhost:3001';
@@ -49,6 +52,7 @@ type TrackEvent = {
   properties?: Record<string, unknown>;
   client_ts: string;
   device_type?: string;
+  intent_vector?: number[];
 };
 
 // ─── Session Management ────────────────────────
@@ -65,7 +69,8 @@ function getOrCreateSessionId(): string {
     return stored;
   }
 
-  // New session
+  // New session — reset intent vector
+  intentCalculator.reset();
   const newId = 'sess_' + Math.random().toString(36).substring(2) + Date.now().toString(36);
   sessionStorage.setItem('_ba_session_id', newId);
   sessionStorage.setItem('_ba_session_ts', now.toString());
@@ -152,6 +157,8 @@ type RiskResult = {
   current_state: string;
   conversion_probability: number;
   explanation: string;
+  intervention?: string;
+  intent_vector?: number[];
 };
 
 type RiskCallback = (result: RiskResult) => void;
@@ -167,6 +174,10 @@ function onRiskUpdate(cb: RiskCallback) {
 
 async function scoreCurrentSession() {
   if (sessionStates.length < 2) return;
+
+  // Compute the current intent vector from session signals
+  const intentVector = buildAndUpdateIntentVector();
+
   try {
     const res = await fetch(`${ANALYTICS_API}/api/score`, {
       method: 'POST',
@@ -175,6 +186,7 @@ async function scoreCurrentSession() {
         session_id: getOrCreateSessionId(),
         event_sequence: sessionStates,
         timing_deltas_ms: sessionTimings,
+        intent_vector: intentVector,
         latest_context: {
           prior_cart_adds: sessionContext.cartAdds,
           prior_searches: sessionContext.searchCount,
@@ -187,6 +199,8 @@ async function scoreCurrentSession() {
     });
     if (!res.ok) return;
     const result: RiskResult = await res.json();
+    // Attach intent vector to the result for downstream consumers
+    result.intent_vector = intentVector;
     riskCallbacks.forEach(cb => cb(result));
   } catch {
     // Non-fatal — scoring is best-effort
@@ -214,6 +228,7 @@ const sessionContext = {
   arrivedViaSearch: false,
   scrollVelocityAvg: 0,
   microHesitations: 0,
+  returnViewCount: 0,
 };
 
 let lastScrollY = 0;
@@ -253,6 +268,48 @@ if (typeof window !== 'undefined') {
 
 export function registerMicroHesitation() {
     sessionContext.microHesitations += 1;
+}
+
+// ─── Intent Vector Bridge ───────────────────────────────────────
+// Translates session context into SessionSignals for the calculator.
+
+function buildAndUpdateIntentVector(): IntentVector {
+  const now = Date.now();
+
+  // Count unique categories
+  const categories = new Set(
+    sessionContext.productsSeen.map(p => p.category).filter(Boolean)
+  );
+
+  // Count same-category views for current product
+  const currentProduct = sessionContext.productsSeen[sessionContext.productsSeen.length - 1];
+  const sameCatViews = currentProduct?.category
+    ? sessionContext.productsSeen.filter(
+        p => p.category === currentProduct.category && p.id !== currentProduct.id
+      ).length
+    : 0;
+
+  const signals: SessionSignals = {
+    sessionDurationS: sessionContext.sessionStartTs > 0
+      ? Math.round((now - sessionContext.sessionStartTs) / 1000) : 0,
+    timeSinceLastEventMs: lastEventTime > 0 ? now - lastEventTime : 0,
+    timeOnCurrentPageMs: sessionContext.currentProductEntryTs > 0
+      ? now - sessionContext.currentProductEntryTs : 0,
+    scrollDepthPct: sessionContext.currentScrollDepth,
+    scrollVelocityAvg: sessionContext.scrollVelocityAvg,
+    totalProductViews: sessionContext.productsSeen.length,
+    uniqueCategoriesViewed: categories.size,
+    returnViewCount: sessionContext.returnViewCount,
+    sameCategoryViews: sameCatViews,
+    searchCount: sessionContext.searchCount,
+    pricesViewed: sessionContext.productsSeen.map(p => p.price),
+    currentProductPrice: currentProduct?.price ?? null,
+    cartAdds: sessionContext.cartAdds,
+    microHesitations: sessionContext.microHesitations,
+    isFromSearch: sessionContext.arrivedViaSearch,
+  };
+
+  return intentCalculator.update(signals);
 }
 
 function getDecisionContext(productId: string, productPrice: number, productCategory?: string) {
@@ -369,6 +426,13 @@ export const tracker = {
     if (product.listingPosition !== undefined) {
       sessionContext.lastListingPosition = product.listingPosition;
     }
+
+    // Track return views for ZK segments
+    if (sessionContext.productsSeen.some(p => p.id === product.id)) {
+      sessionContext.returnViewCount += 1;
+      zkSegments.recordReturnView();
+    }
+
     // Reset scroll depth, velocity, hesitations, and record page entry time
     sessionContext.currentScrollDepth = 0;
     sessionContext.scrollVelocityAvg = 0;
@@ -388,24 +452,8 @@ export const tracker = {
       properties: ctx,  // full decision context in properties
     });
 
-    // FedAvg: add this product view as a training sample (label=0 initially)
-    localModel.addSample({
-      prior_product_views: ctx.prior_product_views,
-      prior_cart_adds: ctx.prior_cart_adds,
-      prior_searches: ctx.prior_searches,
-      session_duration_s: ctx.session_duration_so_far_s,
-      price_rank_in_session: ctx.price_rank_in_session,
-      price_vs_median_pct: ctx.price_vs_median_pct ?? 0,
-      is_most_expensive: ctx.is_most_expensive_seen,
-      is_cheapest: ctx.is_cheapest_seen,
-      scroll_depth_pct: ctx.scroll_depth_pct,
-      time_on_page_s: ctx.time_on_page_before_ms / 1000,
-      is_from_search: ctx.is_from_search,
-      is_return_view: ctx.is_return_view,
-      same_category_views: ctx.same_category_views_before,
-      hour_of_day: ctx.hour_of_day,
-      scroll_velocity: ctx.scroll_velocity_avg,
-    });
+    // ZK Segments: record view counter (category tracked for power_browser)
+    zkSegments.recordView(product.category);
 
     // Update session state AFTER tracking
     sessionContext.productsSeen.push({
@@ -447,8 +495,17 @@ export const tracker = {
     });
 
     sessionContext.cartAdds += 1;
-    // FedAvg: mark the most recent product view sample as a cart-add (label=1)
-    localModel.markLastAsCartAdd();
+
+    // ZK Segments: record spend commitment
+    zkSegments.recordSpendCommitment(product.price * (product.quantity || 1));
+
+    // Check if any segments now qualify (async, non-blocking)
+    if (sessionContext.productsSeen.length % 5 === 0 || sessionContext.cartAdds > 0) {
+      const sessionId = getOrCreateSessionId();
+      if (sessionId) {
+        zkSegments.checkAndProve(sessionId).catch(() => {});
+      }
+    }
   },
 
   /**
@@ -508,6 +565,13 @@ export const tracker = {
   },
 
   /**
+   * Get the current intent vector.
+   */
+  getIntentVector(): IntentVector {
+    return intentCalculator.getVector();
+  },
+
+  /**
    * Flush queue immediately (e.g., before page unload).
    */
   flush,
@@ -518,31 +582,21 @@ export const tracker = {
    * Use this to trigger interventions (e.g., show a discount) when risk is high.
    *
    * @example
-   *   tracker.onRiskUpdate(({ risk_tier }) => {
+   *   tracker.onRiskUpdate(({ risk_tier, intent_vector }) => {
    *     if (risk_tier === 'critical') showRetentionModal();
    *   });
    */
   onRiskUpdate,
 };
 
-// Auto-flush on page unload + FedAvg gradient send
+// Auto-flush on page unload (no more FedAvg gradient send)
 if (typeof window !== 'undefined') {
   window.addEventListener('beforeunload', () => {
     flush();
-    // FedAvg: send gradient delta if session had ≥3 product views
-    const sid = getOrCreateSessionId();
-    if (sid) {
-      localModel.sendUpdate(sid);
-    }
   });
   window.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') {
       flush();
-      // Also trigger FedAvg on tab hide (mobile: tab switch = likely session end)
-      const sid = getOrCreateSessionId();
-      if (sid) {
-        localModel.sendUpdate(sid);
-      }
     }
   });
 }
