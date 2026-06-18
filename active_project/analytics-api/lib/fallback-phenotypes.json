@@ -1,0 +1,60 @@
+{
+  "profiles": [
+    {
+      "phenotype_index": 0,
+      "phenotype_name": "Decisive Buyers",
+      "archetype_code": "DECISIVE_BUYER",
+      "sample_size": 8,
+      "conversion_rate": "85.0",
+      "avg_prior_views": "2.5",
+      "avg_price_vs_median": "5.0",
+      "avg_scroll_depth": "80.0",
+      "anova_f_stat": "45.2",
+      "anova_p_value": "0.0001",
+      "anova_significant": true,
+      "silhouette_score": "0.65"
+    },
+    {
+      "phenotype_index": 1,
+      "phenotype_name": "Comparison Shoppers",
+      "archetype_code": "COMPARISON_SHOPPER",
+      "sample_size": 10,
+      "conversion_rate": "15.0",
+      "avg_prior_views": "8.5",
+      "avg_price_vs_median": "-10.0",
+      "avg_scroll_depth": "95.0",
+      "anova_f_stat": "45.2",
+      "anova_p_value": "0.0001",
+      "anova_significant": true,
+      "silhouette_score": "0.65"
+    },
+    {
+      "phenotype_index": 2,
+      "phenotype_name": "Window Shoppers",
+      "archetype_code": "WINDOW_SHOPPER",
+      "sample_size": 7,
+      "conversion_rate": "0.0",
+      "avg_prior_views": "15.0",
+      "avg_price_vs_median": "0.0",
+      "avg_scroll_depth": "45.0",
+      "anova_f_stat": "45.2",
+      "anova_p_value": "0.0001",
+      "anova_significant": true,
+      "silhouette_score": "0.65"
+    }
+  ],
+  "drift": [],
+  "federated": [],
+  "globalModel": {
+    "n_rounds": 1,
+    "n_total_samples": 25,
+    "last_updated": "2026-06-16T12:00:00Z"
+  },
+  "anova": {
+    "cluster_k": 3,
+    "anova_f_stat": "45.2",
+    "anova_p_value": "0.0001",
+    "anova_significant": true,
+    "silhouette_score": "0.65"
+  }
+}

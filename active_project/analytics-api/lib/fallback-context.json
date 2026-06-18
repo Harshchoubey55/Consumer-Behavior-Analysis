@@ -1,0 +1,43 @@
+{
+  "insights": [
+    {
+      "insight_id": "1",
+      "product_id": "prod_001",
+      "product_title": "Wireless Earbuds",
+      "insight_type": "PRICE_ANCHOR",
+      "severity": "info",
+      "title": "Price Anchoring Effect",
+      "finding": "Conversion is higher when users view more expensive items first.",
+      "evidence": "Users who saw items > $150 before this item converted at 45%, compared to 20% otherwise.",
+      "action": "Show higher priced items in 'You may also like'.",
+      "high_context": "Seen >$150",
+      "low_context": "Has not seen >$150",
+      "high_rate": "45.0",
+      "low_rate": "20.0",
+      "rate_difference": "25.0",
+      "relative_lift": "2.25",
+      "sample_size": 25,
+      "generated_at": "Jun 16 12:00"
+    }
+  ],
+  "heatmap": [],
+  "insightTypeDist": [
+    { "insight_type": "PRICE_ANCHOR", "count": "1", "avg_lift": "2.25" }
+  ],
+  "contextSensitiveProducts": [
+    {
+      "product_id": "prod_001",
+      "product_title": "Wireless Earbuds",
+      "insight_count": "1",
+      "max_lift": "2.25",
+      "max_rate_diff": "25.0",
+      "severities": "info"
+    }
+  ],
+  "dimensionSummary": [],
+  "sessionContextDist": [
+    { "metric": "Avg products viewed before decision", "avg_value": "4.2", "p25": "2.0", "p75": "6.5" },
+    { "metric": "Avg price position vs. median (%)", "avg_value": "5.5", "p25": "-10.0", "p75": "15.0" },
+    { "metric": "Avg scroll depth (%)", "avg_value": "75.0", "p25": "45.0", "p75": "95.0" }
+  ]
+}

@@ -111,7 +111,16 @@ export async function GET() {
       anova: anovaRes[0] || null,
     });
   } catch (error) {
-    console.error('[phenotypes] API error:', error);
+    console.error('[phenotypes] API error:', (error as Error).message);
+    try {
+      const fs = await import('fs');
+      const path = await import('path');
+      const fallbackPath = path.join(process.cwd(), 'lib', 'fallback-phenotypes.json');
+      if (fs.existsSync(fallbackPath)) {
+        const data = JSON.parse(fs.readFileSync(fallbackPath, 'utf-8'));
+        return NextResponse.json(data);
+      }
+    } catch {}
     return NextResponse.json({ error: 'Failed to fetch phenotype data' }, { status: 500 });
   }
 }

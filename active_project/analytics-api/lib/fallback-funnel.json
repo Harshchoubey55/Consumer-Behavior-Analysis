@@ -1,0 +1,21 @@
+{
+  "funnel": [
+    { "step_name": "home", "step_order": 1, "session_count": 25, "user_count": 20, "dropoff_rate": 0, "retention_rate": 100 },
+    { "step_name": "product_listing", "step_order": 2, "session_count": 22, "user_count": 18, "dropoff_rate": 10.0, "retention_rate": 90.0 },
+    { "step_name": "product_detail", "step_order": 3, "session_count": 18, "user_count": 16, "dropoff_rate": 11.1, "retention_rate": 88.9 },
+    { "step_name": "add_to_cart", "step_order": 4, "session_count": 12, "user_count": 10, "dropoff_rate": 37.5, "retention_rate": 62.5 },
+    { "step_name": "checkout_start", "step_order": 5, "session_count": 10, "user_count": 9, "dropoff_rate": 10.0, "retention_rate": 90.0 },
+    { "step_name": "purchase", "step_order": 6, "session_count": 8, "user_count": 8, "dropoff_rate": 11.1, "retention_rate": 88.9 }
+  ],
+  "historical": [
+    { "snapshot_date": "Jun 10", "step_name": "home", "user_count": 3 },
+    { "snapshot_date": "Jun 11", "step_name": "home", "user_count": 4 },
+    { "snapshot_date": "Jun 12", "step_name": "home", "user_count": 3 }
+  ],
+  "checkoutSteps": [
+    { "step": 1, "users": 10, "label": "Address" },
+    { "step": 2, "users": 9, "label": "Shipping" },
+    { "step": 3, "users": 8, "label": "Payment" },
+    { "step": 4, "users": 8, "label": "Complete" }
+  ]
+}

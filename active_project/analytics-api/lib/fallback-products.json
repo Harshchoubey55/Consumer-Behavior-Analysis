@@ -1,0 +1,52 @@
+{
+  "products": [
+    {
+      "product_id": "prod_001",
+      "product_title": "Wireless Earbuds",
+      "category": "Electronics",
+      "view_count": 45,
+      "unique_viewers": 18,
+      "cart_add_count": 8,
+      "purchase_count": 4,
+      "avg_price": "129.99",
+      "view_to_cart_rate": "17.8",
+      "cart_to_purchase_rate": "50.0",
+      "last_viewed_at": "2026-06-16 14:30"
+    },
+    {
+      "product_id": "prod_002",
+      "product_title": "Smart Watch",
+      "category": "Electronics",
+      "view_count": 32,
+      "unique_viewers": 15,
+      "cart_add_count": 4,
+      "purchase_count": 2,
+      "avg_price": "249.99",
+      "view_to_cart_rate": "12.5",
+      "cart_to_purchase_rate": "50.0",
+      "last_viewed_at": "2026-06-16 12:15"
+    },
+    {
+      "product_id": "prod_003",
+      "product_title": "Bluetooth Speaker",
+      "category": "Electronics",
+      "view_count": 28,
+      "unique_viewers": 12,
+      "cart_add_count": 3,
+      "purchase_count": 2,
+      "avg_price": "89.99",
+      "view_to_cart_rate": "10.7",
+      "cart_to_purchase_rate": "66.7",
+      "last_viewed_at": "2026-06-15 09:45"
+    }
+  ],
+  "searchTerms": [
+    { "query": "earbuds", "count": "12" },
+    { "query": "watch", "count": "8" },
+    { "query": "speaker", "count": "5" }
+  ],
+  "categories": [
+    { "category": "Electronics", "views": "105", "cart_adds": "15" },
+    { "category": "Accessories", "views": "45", "cart_adds": "5" }
+  ]
+}
