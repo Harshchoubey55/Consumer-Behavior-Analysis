@@ -20,6 +20,7 @@ services:
       - ./analytics-engine/sql/005_context_seed.sql:/docker-entrypoint-initdb.d/05_context_seed.sql
       - ./analytics-engine/sql/006_phenotypes.sql:/docker-entrypoint-initdb.d/06_phenotypes.sql
       - ./analytics-engine/sql/007_intent_bandit_zk.sql:/docker-entrypoint-initdb.d/07_intent_bandit_zk.sql
+      - ./analytics-engine/sql/008_field_sessions.sql:/docker-entrypoint-initdb.d/08_field_sessions.sql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d analytics_db"]
       interval: 5s

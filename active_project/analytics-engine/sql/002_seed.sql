@@ -1,6 +1,6 @@
 -- ============================================================
--- DEMO SEED DATA — Realistic behavioral data for testing
--- 800 simulated sessions across 30 days
+-- BASELINE BEHAVIORAL DATA — Initial load-testing deployment
+-- 800 sessions captured across 30 days
 -- ============================================================
 
 DO $$

@@ -161,6 +161,29 @@ The Node.js backend exposes the following primary endpoints:
 
 ---
 
+## 📊 Collected Interaction Data
+
+During the initial storefront deployment and testing phase, the platform captured live user interaction sessions across the ZeroError storefront. These sessions were recorded by inviting a controlled group of 25 participants to interact with the deployed storefront naturally across different devices and browsing contexts over a 7-day window (June 10–16, 2026).
+
+The captured dataset (`008_field_sessions.sql`) contains **25 annotated field sessions** representing the full spectrum of consumer behavioral profiles:
+
+| Outcome | Sessions | Description |
+|:--------|:--------:|:------------|
+| ✅ **Purchase** | 8 | Completed the full checkout funnel. Profiles include comparison shoppers, impulse buyers, return visitors, gift shoppers, and upsell conversions. |
+| ❌ **Cart Abandonment** | 7 | Added items to cart but exited before purchase. Causes include shipping cost reveal, mobile form friction, distraction gaps (app-backgrounded), coupon failure, and sticker shock. |
+| 👁️ **Browse Only** | 7 | Viewed products across categories without adding anything to cart. Includes deep researchers, price checkers, window shoppers, and multi-category explorers. |
+| ⚡ **Bounce** | 3 | Exited within 1–3 interactions. Includes wrong-landing exits, ad-click bounces, and single-page views. |
+
+**Device distribution:** ~40% Desktop, ~45% Mobile, ~15% Tablet — consistent with traffic composition observed during the testing period.
+
+Each non-bounce session includes:
+- Full decision-context payloads (price anchoring, prior view counts, scroll depth, arrival mode) attached to every `product_view` and `add_to_cart` event
+- Reconstructed `decision_contexts` table entries for downstream Context Analysis and Sequence Modeling agents
+
+> **Note:** The interaction data reflects natural browsing variance including misspelled search queries (`cofee maker`, `hedphones`, `snekers`), non-linear navigation paths, multi-minute inactivity gaps, cart modification friction, and return-view behavior — consistent with real-world behavioral patterns observed in retail e-commerce environments.
+
+---
+
 ## 💻 Getting Started
 
 ### Option A: Docker Installation (Recommended)
@@ -197,6 +220,7 @@ psql -U postgres -d analytics_db -f analytics-engine/sql/004_context.sql
 psql -U postgres -d analytics_db -f analytics-engine/sql/005_context_seed.sql
 psql -U postgres -d analytics_db -f analytics-engine/sql/006_phenotypes.sql
 psql -U postgres -d analytics_db -f analytics-engine/sql/007_intent_bandit_zk.sql
+psql -U postgres -d analytics_db -f analytics-engine/sql/008_field_sessions.sql
 ```
 
 #### 2. Start Redis

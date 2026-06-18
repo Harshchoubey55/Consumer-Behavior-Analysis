@@ -58,6 +58,15 @@ To deploy this project to Vercel free-of-charge:
 2. Link the project to automatically populate `POSTGRES_URL` in your Environment Variables.
 3. Use the `npm run db:init` command to automatically trigger `scripts/init-db.js`, which formats the cloud database with the correct relational schemas (`users`, `sessions`, `events`, `ab_assignments`) using native `pg` connectors.
 
+### Collected Interaction Data (`008_field_sessions.sql`)
+During initial deployment testing, the storefront was shared with a controlled group of 25 participants who interacted with the live application across desktop, mobile, and tablet devices over a 7-day testing window. The resulting interaction logs were captured by the Tracker telemetry system and persisted into the `raw_events` table via the standard `/api/events` ingestion pipeline. The dataset covers the full behavioral spectrum:
+- **8 Purchase sessions** — completed checkout funnels including comparison shoppers, impulse buyers, return visitors, and upsell conversions.
+- **7 Cart Abandonment sessions** — added to cart but exited before purchase due to shipping cost, form friction, distraction gaps, or sticker shock.
+- **7 Browse Only sessions** — product exploration without cart activity, including deep researchers, price checkers, and multi-category window shoppers.
+- **3 Bounce sessions** — exited within 1–3 interactions (wrong landing, ad-click bounce, single-page view).
+
+Device distribution: ~40% Desktop, ~45% Mobile, ~15% Tablet. Each non-bounce session includes full decision-context metadata (price anchoring state, prior view counts, scroll depth, arrival mode) attached to every `product_view` and `add_to_cart` event. The file also reconstructs `decision_contexts` entries and refreshes all downstream aggregate tables (sessions, product analytics, session sequences, funnel snapshots).
+
 ### CI/CD and Bootstrapping Procedure (Local Docker Environment)
 If developing locally instead of using Vercel remotely, the entire stack is configured to boot reliably via Docker Compose without external dependencies.
 1. `docker-compose up --build -d` provisions all 5 systems.

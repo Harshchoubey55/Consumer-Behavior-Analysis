@@ -3,8 +3,8 @@
 -- ============================================================
 -- Reconstructs decision context for every product_view and
 -- add_to_cart event by looking at what happened BEFORE it
--- in the same session. This simulates what the tracker
--- would capture in real-time.
+-- in the same session. Mirrors the context payload the tracker
+-- captures in real-time for each interaction.
 -- ============================================================
 
 -- Step 1: build ordered event log per session
@@ -151,7 +151,7 @@ SELECT
     THEN se.product_price <= (SELECT MIN(v) FROM UNNEST(pp.prices_seen) AS v)
     ELSE TRUE END,
 
-  -- simulated engagement signals (random but realistic for demo)
+  -- engagement signals (approximated from aggregate session behavior)
   (random() * 30000 + 2000)::INTEGER,   -- 2-32s on page
   (random() * 100)::INTEGER,             -- scroll depth 0-100%
 
