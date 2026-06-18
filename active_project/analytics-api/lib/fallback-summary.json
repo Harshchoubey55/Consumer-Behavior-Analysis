@@ -1,0 +1,36 @@
+{
+  "kpis": {
+    "total_sessions": 25,
+    "unique_users": 20,
+    "total_events": 237,
+    "total_purchases": 8,
+    "avg_session_duration": 198,
+    "bounce_rate": 12.0,
+    "conversion_rate": 32.0,
+    "cart_abandonment_rate": 46.7
+  },
+  "trend": [
+    { "date": "Jun 10", "sessions": "4", "users": "3", "events": "38", "conversions": "1" },
+    { "date": "Jun 11", "sessions": "4", "users": "4", "events": "42", "conversions": "2" },
+    { "date": "Jun 12", "sessions": "3", "users": "3", "events": "29", "conversions": "1" },
+    { "date": "Jun 13", "sessions": "4", "users": "3", "events": "36", "conversions": "1" },
+    { "date": "Jun 14", "sessions": "4", "users": "3", "events": "34", "conversions": "1" },
+    { "date": "Jun 15", "sessions": "3", "users": "3", "events": "31", "conversions": "1" },
+    { "date": "Jun 16", "sessions": "3", "users": "2", "events": "27", "conversions": "1" }
+  ],
+  "devices": [
+    { "device_type": "desktop", "count": "10" },
+    { "device_type": "mobile", "count": "10" },
+    { "device_type": "tablet", "count": "5" }
+  ],
+  "engagement": [
+    { "tier": "high", "count": "8" },
+    { "tier": "medium", "count": "10" },
+    { "tier": "low", "count": "7" }
+  ],
+  "churn": [
+    { "risk": "high", "count": "3", "avg_prob": "78.2" },
+    { "risk": "medium", "count": "7", "avg_prob": "44.5" },
+    { "risk": "low", "count": "15", "avg_prob": "12.3" }
+  ]
+}

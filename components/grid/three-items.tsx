@@ -41,7 +41,35 @@ export async function ThreeItemGrid() {
   // Load products directly from Medusa and show the first three on the homepage.
   const homepageItems = await getProducts({});
 
-  if (!homepageItems[0] || !homepageItems[1] || !homepageItems[2]) return null;
+  if (!homepageItems[0] || !homepageItems[1] || !homepageItems[2]) {
+    return (
+      <section className="mx-auto flex max-w-screen-2xl flex-col items-center justify-center gap-4 px-4 py-16 text-center">
+        <div className="rounded-lg border border-neutral-200 bg-white p-12 dark:border-neutral-800 dark:bg-black">
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            fill="none"
+            viewBox="0 0 24 24"
+            strokeWidth={1.5}
+            stroke="currentColor"
+            className="mx-auto mb-4 h-12 w-12 text-neutral-400"
+          >
+            <path
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              d="M13.5 21v-7.5a.75.75 0 0 1 .75-.75h3a.75.75 0 0 1 .75.75V21m-4.5 0H2.36m11.14 0H18m0 0h3.64m-1.39 0V9.349M3.75 21V9.349m0 0a.75.75 0 0 1-.22-.53V5.25a.75.75 0 0 1 .75-.75h15a.75.75 0 0 1 .75.75v3.569a.75.75 0 0 1-.22.53m-16.06 0L12 13.5m8.25-4.151L12 13.5m0 0V21"
+            />
+          </svg>
+          <h2 className="mb-2 text-xl font-bold text-neutral-900 dark:text-neutral-100">
+            Store Coming Soon
+          </h2>
+          <p className="text-sm text-neutral-500 dark:text-neutral-400">
+            The commerce backend is not connected. Products will appear here once the Medusa server
+            is running.
+          </p>
+        </div>
+      </section>
+    );
+  }
 
   const [firstProduct, secondProduct, thirdProduct] = homepageItems;
 

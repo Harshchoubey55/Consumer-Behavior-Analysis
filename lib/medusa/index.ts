@@ -370,30 +370,40 @@ export async function getCart(cartId: string): Promise<Cart | null> {
 }
 
 export async function getCategories(): Promise<ProductCollection[]> {
-  const res = await medusaRequest({
-    method: 'GET',
-    path: '/product-categories',
-    tags: ['categories']
-  });
+  try {
+    const res = await medusaRequest({
+      method: 'GET',
+      path: '/product-categories',
+      tags: ['categories']
+    });
 
-  // Reshape categories and hide categories starting with 'hidden'
-  const categories = (res.body.product_categories ?? [])
-    .map((collection: ProductCategory) => reshapeCategory(collection))
-    .filter(
-      (collection: ProductCollection | undefined) =>
-        collection?.handle && !collection.handle.startsWith('hidden')
-    );
+    // Reshape categories and hide categories starting with 'hidden'
+    const categories = (res.body.product_categories ?? [])
+      .map((collection: ProductCategory) => reshapeCategory(collection))
+      .filter(
+        (collection: ProductCollection | undefined) =>
+          collection?.handle && !collection.handle.startsWith('hidden')
+      );
 
-  return categories;
+    return categories;
+  } catch (e) {
+    console.error('Medusa getCategories: backend unreachable, returning empty list.', e);
+    return [];
+  }
 }
 
 export async function getCategory(handle: string): Promise<ProductCollection | undefined> {
-  const res = await medusaRequest({
-    method: 'GET',
-    path: `/product-categories?handle=${handle}&expand=products`,
-    tags: ['categories', 'products']
-  });
-  return res.body.product_categories[0];
+  try {
+    const res = await medusaRequest({
+      method: 'GET',
+      path: `/product-categories?handle=${handle}&expand=products`,
+      tags: ['categories', 'products']
+    });
+    return res.body.product_categories[0];
+  } catch (e) {
+    console.error(`Medusa getCategory(${handle}): backend unreachable.`, e);
+    return undefined;
+  }
 }
 
 export async function getCategoryProducts(
@@ -401,35 +411,45 @@ export async function getCategoryProducts(
   reverse?: boolean,
   sortKey?: string
 ): Promise<Product[]> {
-  const res = await medusaRequest({
-    method: 'GET',
-    path: `/product-categories?handle=${handle}`,
-    tags: ['categories']
-  });
+  try {
+    const res = await medusaRequest({
+      method: 'GET',
+      path: `/product-categories?handle=${handle}`,
+      tags: ['categories']
+    });
 
-  if (!res || !res.body.product_categories || res.body.product_categories.length === 0) {
+    if (!res || !res.body.product_categories || res.body.product_categories.length === 0) {
+      return [];
+    }
+
+    const category = res.body.product_categories[0];
+
+    if (!category) {
+      return [];
+    }
+
+    const category_products = await getProducts({ reverse, sortKey, categoryId: category.id });
+
+    return category_products;
+  } catch (e) {
+    console.error(`Medusa getCategoryProducts(${handle}): backend unreachable, returning empty list.`, e);
     return [];
   }
-
-  const category = res.body.product_categories[0];
-
-  if (!category) {
-    return [];
-  }
-
-  const category_products = await getProducts({ reverse, sortKey, categoryId: category.id });
-
-  return category_products;
 }
 
-export async function getProduct(handle: string): Promise<Product> {
-  const res = await medusaRequest({
-    method: 'GET',
-    path: `/products?handle=${handle}&limit=1`,
-    tags: ['products']
-  });
-  const product = res.body.products[0];
-  return reshapeProduct(product);
+export async function getProduct(handle: string): Promise<Product | undefined> {
+  try {
+    const res = await medusaRequest({
+      method: 'GET',
+      path: `/products?handle=${handle}&limit=1`,
+      tags: ['products']
+    });
+    const product = res.body.products[0];
+    return reshapeProduct(product);
+  } catch (e) {
+    console.error(`Medusa getProduct(${handle}): backend unreachable.`, e);
+    return undefined;
+  }
 }
 
 export async function getProducts({
@@ -443,60 +463,70 @@ export async function getProducts({
   sortKey?: string;
   categoryId?: string;
 }): Promise<Product[]> {
-  let res;
+  try {
+    let res;
 
-  if (query) {
-    res = await medusaRequest({
-      method: 'GET',
-      path: `/products?q=${query}&limit=100`,
-      tags: ['products']
-    });
-  } else if (categoryId) {
-    res = await medusaRequest({
-      method: 'GET',
-      path: `/products?category_id[]=${categoryId}&limit=100`,
-      tags: ['products']
-    });
-  } else {
-    res = await medusaRequest({ method: 'GET', path: `/products?limit=100`, tags: ['products'] });
-  }
+    if (query) {
+      res = await medusaRequest({
+        method: 'GET',
+        path: `/products?q=${query}&limit=100`,
+        tags: ['products']
+      });
+    } else if (categoryId) {
+      res = await medusaRequest({
+        method: 'GET',
+        path: `/products?category_id[]=${categoryId}&limit=100`,
+        tags: ['products']
+      });
+    } else {
+      res = await medusaRequest({ method: 'GET', path: `/products?limit=100`, tags: ['products'] });
+    }
 
-  if (!res) {
-    console.error("Couldn't fetch products");
+    if (!res) {
+      console.error("Couldn't fetch products");
+      return [];
+    }
+
+    // Debug logging to understand what the Medusa backend is returning.
+    if (!res.body || !('products' in res.body)) {
+      console.error('Medusa getProducts: `products` field missing in response body:', res.body);
+    }
+
+    const rawProducts = res.body && Array.isArray(res.body.products) ? res.body.products : [];
+
+    const products: Product[] = rawProducts.map((product: MedusaProduct) => reshapeProduct(product));
+
+    sortKey === 'PRICE' &&
+      products.sort(
+        (a, b) =>
+          parseFloat(a.priceRange.maxVariantPrice.amount) -
+          parseFloat(b.priceRange.maxVariantPrice.amount)
+      );
+
+    sortKey === 'CREATED_AT' &&
+      products.sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
+
+    reverse && products.reverse();
+
+    return products;
+  } catch (e) {
+    console.error('Medusa getProducts: backend unreachable, returning empty list.', e);
     return [];
   }
-
-  // Debug logging to understand what the Medusa backend is returning.
-  if (!res.body || !('products' in res.body)) {
-    console.error('Medusa getProducts: `products` field missing in response body:', res.body);
-  }
-
-  const rawProducts = res.body && Array.isArray(res.body.products) ? res.body.products : [];
-
-  const products: Product[] = rawProducts.map((product: MedusaProduct) => reshapeProduct(product));
-
-  sortKey === 'PRICE' &&
-    products.sort(
-      (a, b) =>
-        parseFloat(a.priceRange.maxVariantPrice.amount) -
-        parseFloat(b.priceRange.maxVariantPrice.amount)
-    );
-
-  sortKey === 'CREATED_AT' &&
-    products.sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
-
-  reverse && products.reverse();
-
-  return products;
 }
 
 export async function getMenu(menu: string): Promise<any[]> {
   if (menu === 'next-js-frontend-header-menu') {
-    const categories = await getCategories();
-    return categories.map((cat) => ({
-      title: cat.title,
-      path: cat.path
-    }));
+    try {
+      const categories = await getCategories();
+      return categories.map((cat) => ({
+        title: cat.title,
+        path: cat.path
+      }));
+    } catch (e) {
+      console.error('Medusa getMenu: backend unreachable, returning empty menu.', e);
+      return [];
+    }
   }
 
   if (menu === 'next-js-frontend-footer-menu') {
