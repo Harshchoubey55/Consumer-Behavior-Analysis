@@ -1,13 +1,15 @@
 name: test
 on: pull_request
+# Cancel an older run of the same pull request when a new commit arrives.
+# Built into Actions, so it needs no token (the previous cancel step needed write
+# access, which Dependabot pull requests do not get, and failed every run).
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - name: Cancel running workflows
-        uses: styfle/cancel-workflow-action@0.11.0
-        with:
-          access_token: ${{ github.token }}
       - name: Checkout repo
         uses: actions/checkout@v3
       - name: Set node version
